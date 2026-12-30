@@ -82,6 +82,7 @@ from giraffe.resources import PhaseSampler, SAMPLING
 from giraffe.runner import run_suite
 from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, StopCause, cause_of, stop_kind_of,
                             stopping_fields, finished_fields, latch_report_cancellation)
+from giraffe.stop_cause import StopSignal
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe import report_html, run_wire
@@ -419,7 +420,7 @@ class _RunLoop:
             current = self.current
             thread = self.thread
         if current is not None:
-            current.request_stop(cancel=True)
+            current.request_stop(states.STOP_KIND_SHUTDOWN, cancel=True)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
@@ -455,6 +456,7 @@ class _RunThread:
         self.loop = None
         self.task = None
         self.stop = None
+        self.stop_kind = None
         self.stopping = threading.Event()
         self.cancelling = threading.Event()
         self.cancel_delivered = False
@@ -518,7 +520,9 @@ class _RunThread:
                 return acknowledgment.result()
             raise
 
-    def request_stop(self, *, cancel=False):
+    def request_stop(self, kind=None, *, cancel=False):
+        # Stored before signalling: the first caller keeps the attribution, even while the job is queued.
+        self.stop_kind = self.stop_kind or kind
         self.stopping.set()
         if cancel:
             self.cancelling.set()
@@ -530,14 +534,14 @@ class _RunThread:
                 pass  # The loop finished between checking and signalling.
 
     def _signal(self):
-        self.stop.set()
+        self.stop.request(self.stop_kind)
         if self.cancelling.is_set() and not self.cancel_delivered:
             self.cancel_delivered = True
             self.task.cancel()
 
     def _run(self, runner):
         async def run():
-            self.stop = asyncio.Event()
+            self.stop = StopSignal()
             self.loop = asyncio.get_running_loop()
             self.task = asyncio.create_task(self.operation(self.stop))
             if self.stopping.is_set():
@@ -1273,7 +1277,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "first_read_output_tokens", "last_read_output_tokens", "read_output_tokens_source",
                                     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
                                     "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
+                                    "tool_calls_stripped",
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
+                                if record.get("tool_calls"):
+                                    request["tool_calls_stripped"] = True
                                 if isinstance(record.get("prefill"), dict) and PrefillEvidence.request_is_eligible(
                                         status=record.get("status"), http_status=record.get("http_status"),
                                         identity=record.get("identity"), scenario=record.get("scenario")):
@@ -1500,6 +1507,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # Called exclusively on the server loop, including worker progress.
         if job is not active or job.get("terminal"):
             return
+        if event.get("event") == "run_finished":
+            job["outcome_known"] = True
         if event.get("event") in {"run_stopping", "run_finished"}:
             kind = event.get("stop_kind")
             fields = finished_fields(StopCause(kind, "") if kind else None, event.get("abort_reason"))
@@ -2110,14 +2119,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             await asyncio.gather(recovery, return_exceptions=True)
             if active:
                 job = active
-                job["worker"].request_stop()
+                job["worker"].request_stop(states.STOP_KIND_SHUTDOWN)
                 task = job["task"]
                 try:
                     await asyncio.wait_for(asyncio.shield(_completion_future(job["future"])), timeout=_SHUTDOWN_SECONDS)
                 except (TimeoutError, asyncio.CancelledError):
                     saving_partial(job)
                     await run_in_threadpool(save_metadata, job["directory"], dict(job["meta"]))
-                    job["worker"].request_stop(cancel=True)
+                    job["worker"].request_stop(states.STOP_KIND_SHUTDOWN, cancel=True)
                 except Exception:
                     logger.exception("Run worker failed during server shutdown for %s", job["id"])
                 finally:
@@ -2546,7 +2555,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     # Defensive fallback for runners that attach a partial report
                     # without latching a cause before propagating cancellation.
                     if cancellation is not None and not report.abort_reason:
-                        latch_report_cancellation(report, replace_soft=False)
+                        latch_report_cancellation(report, job["worker"].stop_kind or states.STOP_KIND_CANCELLED,
+                                                  replace_soft=False)
                         writer.record_stop_cause(report.observations["stop_cause"])
                     report.observations.setdefault("client_timing_health", {}).update(pauses)
                     for check in report.checks:
@@ -2576,7 +2586,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             async def finish_report(report):
                 nonlocal condition_rows, export_error_id
                 if cancelled is not None and not report.abort_reason:
-                    latch_report_cancellation(report, replace_soft=False)
+                    latch_report_cancellation(report, job["worker"].stop_kind or states.STOP_KIND_CANCELLED,
+                                              replace_soft=False)
                     try:
                         await run_in_threadpool(writer.append_final_stop_cause, report.observations["stop_cause"])
                     except (OSError, TimeoutError):
@@ -2600,7 +2611,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except asyncio.CancelledError as error:
                 cancelled = error
                 stop_wait_attempted = True
-                worker.request_stop(cancel=True)
+                worker.request_stop(states.STOP_KIND_SHUTDOWN, cancel=True)
                 remaining = saving_partial(job)
                 meta.update(state=states.RUN_STOPPING, progress=run_wire.progress_snapshot(job))
                 await run_in_threadpool(save_metadata, job["directory"], meta)
@@ -2617,7 +2628,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         except asyncio.CancelledError as error:
             cancelled = error
             if not stop_wait_attempted:
-                job["worker"].request_stop(cancel=True)
+                job["worker"].request_stop(states.STOP_KIND_SHUTDOWN, cancel=True)
                 if job["worker"].thread is not None:
                     try:
                         waiting = _completion_future(job["future"])
@@ -3463,10 +3474,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     async def cancel_run(identifier: str):
         if active.get("id") == identifier:
             job = active
+            if job.get("outcome_known") or job["worker"].future.done():
+                # Only the export is left: nothing to stop, and a stop now would rewrite a decided outcome.
+                return {"id": identifier, "state": job["state"], "terminal": False, "result": "already_finished",
+                        **run_wire.job_stop(job)}
             result = "already_stopping" if job["state"] == states.RUN_STOPPING else "stopping"
             job["state"] = states.RUN_STOPPING
             job["meta"]["state"] = states.RUN_STOPPING
-            job["worker"].request_stop()
+            job["worker"].request_stop(states.STOP_KIND_USER)
             announced = dict(run_wire.job_stop(job))
             publish(job, {"event": "run_stopping", "state": states.RUN_STOPPING, **announced}, None)
             try:

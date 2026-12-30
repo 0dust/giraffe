@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from giraffe import states
 from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.cli import _print_result, _say, _warn, main
-from giraffe.display_format import display_width, elapsed, number
+from giraffe.display_format import display_width, elapsed, number, plain_number, quantity
 from giraffe.models import CHECK_NAMES, CheckResult, RunConfig, RunReport
 from giraffe.summary_model import build_run_summary, headline_detail, run_headline
 from giraffe.terminal_summary import (Console, ProgressLines, Terminal, aligned_rows, run_header_lines,
@@ -47,6 +47,21 @@ class Clock:
 
 
 # --- layout primitives ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value,unit,expected", [
+    (850, "ms", "850 ms"), (999.4, "ms", "999 ms"), (999.5, "ms", "1 s"), (999.6, "ms", "1 s"),
+    (2780, "ms", "2.78 s"), (61234, "ms", "61.2 s"), (0, "ms", "0 ms"), (0.0000123, "ms", "0.0000123 ms"),
+    (1234.5, "ms/token", "1.23 s/token"), (12345.678, "tok/s", "12,346 tok/s"), (0.0042, "req/s", "0.0042 req/s"),
+    (None, "ms", "—")])
+def test_quantity_chooses_a_readable_unit(value, unit, expected):
+    assert quantity(value, unit) == expected
+
+
+@pytest.mark.parametrize("value,expected", [(None, "—"), (0, "0"), (0.0000123, "0.0000123"), (12.345, "12.3"),
+                                            (99.96, "100"), (999.6, "1,000"), (1234567, "1,234,567")])
+def test_plain_number_never_uses_an_exponent(value, expected):
+    assert plain_number(value) == expected
+
 
 @pytest.mark.parametrize("width", [60, 100, 120])
 def test_prose_wraps_with_hanging_indent_and_never_splits_paths(width):

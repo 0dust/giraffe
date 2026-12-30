@@ -397,7 +397,7 @@ async def test_strict_consistency_and_insufficient_samples_are_explicit():
 )
 async def test_complete_and_fragmented_tool_calls(mode, fragment, tmp_path):
     with FakeEndpoint(mode=mode) as endpoint:
-        report = await run_suite(config(endpoint, tool_calling=True, retention="none"))
+        report = await run_suite(config(endpoint, tool_calling=True, samples=1, retention="none"))
         requests = [p for p in endpoint.requests if p.get("tools")]
     assert len(requests) == 2
     assert all(p["tool_choice"] == "auto" for p in requests)
@@ -477,7 +477,7 @@ def text_tool_fixture(identifier='weather-text'):
 ])
 async def test_configured_tool_content_scored_independently_over_real_http(mode, expected_status):
     with FakeEndpoint(mode=mode) as endpoint:
-        configuration = config(endpoint, checks=['tools'], tool_checks={'fixtures': [text_tool_fixture()]})
+        configuration = config(endpoint, checks=['tools'], samples=1, tool_checks={'fixtures': [text_tool_fixture()]})
         report = await run_suite(configuration)
         requests = [p for p in endpoint.requests if p.get("tools")]
     records = [r for r in report.requests if "tools" in r.check_ids]
@@ -498,7 +498,7 @@ async def test_configured_tool_content_scored_independently_over_real_http(mode,
 async def test_tool_modes_and_multiple_fixture_budget_are_planned_and_enforced():
     from giraffe.planning import request_plan
     with FakeEndpoint(mode='tool_content') as endpoint:
-        configuration = config(endpoint, checks=['tools'], max_requests=2,
+        configuration = config(endpoint, checks=['tools'], samples=1, max_requests=2,
             tool_checks={'fixtures': [text_tool_fixture('a'), text_tool_fixture('b')], 'modes': ['complete']},
             forced_tool_diagnostic=True)
         plan = request_plan(configuration)
@@ -514,7 +514,7 @@ async def test_tool_modes_and_multiple_fixture_budget_are_planned_and_enforced()
 
 async def test_tool_missing_fixture_cannot_be_satisfied_by_duplicate_record():
     with FakeEndpoint(mode='tool_content') as endpoint:
-        configuration = config(endpoint, checks=['tools'],
+        configuration = config(endpoint, checks=['tools'], samples=1,
             tool_checks={'fixtures': [text_tool_fixture('a'), text_tool_fixture('b')], 'modes': ['complete']})
         report = await run_suite(configuration)
     records = [report.requests[0], report.requests[0].model_copy(update={'id': 'duplicate'})]
@@ -529,7 +529,7 @@ async def test_custom_tools_keep_target_coverage_separate_with_bounded_budgets(b
     from giraffe.planning import request_plan
 
     with FakeEndpoint(mode='tool_content') as healthy, FakeEndpoint(mode='tool_content_missing') as missing:
-        configuration = config(healthy, checks=['tools'], max_requests=budget,
+        configuration = config(healthy, checks=['tools'], samples=1, max_requests=budget,
             targets=[{'name': 'healthy', 'url': healthy.url, 'model': 'fake-model'},
                      {'name': 'missing', 'url': missing.url, 'model': 'fake-model'}],
             tool_checks={'fixtures': [text_tool_fixture('a'), text_tool_fixture('b')]})
@@ -560,7 +560,7 @@ async def test_custom_tools_keep_target_coverage_separate_with_bounded_budgets(b
 def test_tool_evaluation_inconclusive_propagates_without_hiding_failures(other_outcome):
     from giraffe.models import RequestSpec
 
-    configuration = config(SimpleNamespace(url='http://localhost'), checks=['tools'],
+    configuration = config(SimpleNamespace(url='http://localhost'), checks=['tools'], samples=1,
                            tool_checks={'fixtures': [text_tool_fixture()]})
     expectation = configuration.tool_checks.fixtures[0]
     records = []

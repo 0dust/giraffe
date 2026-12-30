@@ -6,23 +6,25 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed, memory_size, number
+from .display_format import elapsed, memory_size, number, plain_number, quantity
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
-from .models import CHECK_NAMES, PREFILL_SOURCES
+from .models import CHECK_NAMES, PREFILL_SOURCES, load_shape_label
 from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
+from .traffic import load_rate_text
 
 if TYPE_CHECKING:  # annotations only
-    from .summary_model import ExtraSection, PerformanceBlock, RunSummary
+    from .summary_model import ExtraSection, PerformanceBlock, RunSummary, TaskResult
 
 SectionLine = tuple[int, str]
+LoadLine = tuple[int, str, Sequence[str]]  # depth, text and the parts of it that must not break when wrapped
 OPTIONAL_NOTE = "Unsupported measurements stay unknown; this does not establish a workload failure."
 TELEMETRY_QUALIFIER = "Freshness and other traffic are qualified in report.json."
 TELEMETRY_SENTENCES = {
@@ -80,17 +82,97 @@ def key_result_text(line: dict) -> str:
     return f"{line['label']}: " + " · ".join(key_result_items(line))
 
 
-def load_workload_lines(workloads: list[dict]) -> list[SectionLine]:
-    """Each workload's setup name and verdict, then its key results one level in.
+def _load_level_label(point: dict) -> str:
+    if point["level"]:
+        return f"{point['level']} concurrent"
+    pattern = _load_pattern_label(point["pattern"], point["bursts"])
+    return f"{load_rate_text(point['rate'])} req/s · {pattern}" if point["rate"] else pattern
+
+
+def _valid_count(measured: dict) -> str:
+    valid, dispatched = measured["valid"], measured["dispatched"]
+    return f"{number(valid)} valid" if valid == dispatched else f"{number(valid)} of {number(dispatched)} valid"
+
+
+def _load_figures(group: dict) -> list[str]:
+    """The saved figures of one result group, in the order the ``Rows:`` legend names them."""
+    if not group["dispatched"]:
+        return ["no requests sent"]
+    if not group["completed"]:
+        return ["no completed responses", _valid_count(group)]
+    times = [group["first_answer_p95_ms"], group["completion_p95_ms"]]
+    requests, tokens = group["completed_requests_per_second"], group["aggregate_output_tokens_per_second"]
+    return [
+        "response time unknown (no valid responses)" if times == [None, None]
+        else " / ".join("unknown" if value is None else number(value) for value in times) + " ms",
+        "req/s unknown" if requests is None else f"{_rate(requests)} req/s",
+        "tok/s unknown (answer token counts incomplete)" if tokens is None else f"{_rate(tokens)} tok/s",
+        _valid_count(group),
+    ]
+
+
+def _load_level_reason(point: dict) -> str:
+    if point["status"] == states.CHECK_INCONCLUSIVE and (point["cut_short"] or not point["dispatched"]):
+        # A cut-short interference level blames missing evidence; only its groups say that the test was truncated.
+        return next((group["reason"] for group in point["groups"] if group["status"] == states.CHECK_INCONCLUSIVE),
+                    point["reason"])
+    return point["reason"]
+
+
+def _load_level_lines(points: list[dict]) -> list[LoadLine]:
+    """One row per tested level of a workload, copied from its saved measurements."""
+    lines: list[LoadLine] = []
+
+    def add(depth: int, label: str, *parts: str, units: Sequence[str] = ()) -> None:
+        lines.append((depth, f"{label}: " + " · ".join(parts), units))
+
+    if any(point["dispatched"] and point["type"] != "interference" for point in points):
+        legend = ["p95 first answer / completion", "completed req/s", "output tok/s", "valid"]
+        add(1, "Rows", *legend, units=legend)
+    shape = None
+    for point in points:
+        sent, groups = point["dispatched"], point["groups"]
+        separate = point["type"] == "mixed" and sent and len({(g["status"], g["reason"]) for g in groups}) > 1
+        depth, units = 1, []
+        if point["type"] == "interference":
+            # Its groups pool the baseline and probe windows, so their figures describe neither.
+            figures = [f"{_valid_count(point)} · no single response time or throughput: this level compares two windows"
+                       if sent else "no requests sent"]
+        elif point["type"] == "mixed":
+            figures = units = [_valid_count(point) if sent else "no requests sent"]
+        else:
+            depth, figures = 2, _load_figures(groups[0])
+            units = figures
+            if point["shape"] != shape:
+                shape = point["shape"]
+                lines.append((1, load_shape_label(shape), ()))
+        notes = []
+        if point["cut_short"] and sent:
+            notes.append("stopped early")
+        if point["status"] != states.CHECK_PASS and not separate:
+            notes.append(_load_level_reason(point))
+        add(depth, _load_level_label(point), check_status_label(point["status"]), *figures, *notes, units=units)
+        if point["type"] == "mixed" and sent:
+            for group in groups:
+                figures = _load_figures(group)
+                verdict = [check_status_label(group["status"])] if separate else []
+                reason = [group["reason"]] if separate and group["status"] != states.CHECK_PASS else []
+                add(2, load_shape_label(group["shape"]), *verdict, *figures, *reason, units=figures)
+    return lines
+
+
+def load_workload_lines(workloads: list[dict]) -> list[LoadLine]:
+    """Each workload's setup name and verdict, then its key results and tested levels one level in.
 
     With one workload its finding is the check's own, already on the check row, so only the verdict is repeated."""
-    lines: list[SectionLine] = []
+    lines: list[LoadLine] = []
     for workload in workloads:
         head = f"{workload['title']}: {check_status_label(workload['status'])}"
         if len(workloads) > 1:
             head += f" · {workload['reason']}"
-        lines.append((0, head))
-        lines.extend((1, key_result_text(line)) for line in workload["key_results"])
+        lines.append((0, head, ()))
+        lines.extend((1, key_result_text(line), key_result_items(line)) for line in workload["key_results"])
+        lines.extend(_load_level_lines(workload["points"]))
     return lines
 
 
@@ -276,6 +358,16 @@ def check_status_label(status: str) -> str:
     return CHECK_STATUS_LABELS.get(status) or status.replace("_", " ").capitalize()
 
 
+TASK_RESULTS_TITLE = "User-supplied task results"
+TASK_RESULTS_NOTE = ("These results do not affect the endpoint verdict or change report.json. "
+                     "Repeat --task-result on later reports.")
+
+
+def task_result_label(result: TaskResult) -> str:
+    label = check_status_label(result.status)
+    return f"{label} (verifier {result.cause})" if result.cause else label
+
+
 def unselected_hint(summary: RunSummary) -> Hint:
     """The rerun hint; its ``--checks`` command, placeholder included, is one unit like every action command."""
     command = "--checks " + ",".join([*summary.selected_ids, "<check id>"])
@@ -321,6 +413,10 @@ _LOAD_POINT = re.compile(r"^load_primary_(?:combinations|mixed|stress)_[a-z_]+?_
 LOAD_PATTERN_LABELS = {"constant": "Constant", "poisson": "Poisson", "bursts": "Bursts only"}
 
 
+def _load_pattern_label(pattern: str, bursts: Any) -> str:
+    return LOAD_PATTERN_LABELS[pattern] + (" + bursts" if bursts and pattern != "bursts" else "")
+
+
 def progress_stage_title(scenario: str, config=None, *, preparing: bool = False) -> str | None:
     """Stage name plus what distinguishes this condition within its check."""
     title = stage_name(scenario, config)
@@ -341,8 +437,7 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
         parts.append(f"{rate:g} req/s")
     if traffic and traffic["pattern"] != "concurrent":
         # The run page's traffic label (loadPointLabel in app.js): equal rates of two patterns stay distinct.
-        parts.append(LOAD_PATTERN_LABELS[traffic["pattern"]]
-                     + (" + bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""))
+        parts.append(_load_pattern_label(traffic["pattern"], traffic["bursts"]))
     return " · ".join(parts)
 
 
@@ -397,9 +492,25 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _tool_attempts(rows: list[dict], target: str) -> tuple[str, list[SectionLine]]:
+    lines = []
+    for row in rows:
+        parts = [f"{row['passed']} of {row['planned']} passed", f"{row['wrong']} wrong" if row["wrong"] else "",
+                 f"{row['errored']} request error{'' if row['errored'] == 1 else 's'}" if row["errored"] else "",
+                 f"{row['unverified']} not verified" if row["unverified"] else "",
+                 f"{row['unfinished']} not finished" if row["unfinished"] else "",
+                 "not repeated after a request error" if row["not_repeated"] else ""]
+        lines.append((0, f"{row['name']}: {titled(*parts)}"))
+    return titled("Tool-call attempts", target), lines
+
+
+def _rate(value: float) -> str:
+    """Two decimals, or three significant digits where those would show a measured rate as zero."""
+    return f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
+
+
 def _prefill_rate(value: float) -> str:
-    rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
-    return f"{rendered} tok/s"
+    return f"{_rate(value)} tok/s"
 
 
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
@@ -433,7 +544,12 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
             if first and row["first_output_text"]:
                 lines.append((1, row["first_output_text"]))
             lines.extend((1, note) for note in row["notes"])
-    lines.append((0, "Rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
+        if row := entry.get("server_wide"):
+            scope = f"Server-wide · {length:,} tokens"
+            lines.append((0, f"{scope}: Unavailable · {row['reason']}" if row["state"] == states.PREFILL_UNAVAILABLE else
+                          f"{scope}: {_prefill_rate(row['tokens_per_second'])} pooled · {number(row['computed_tokens'])} new tokens in "
+                          f"{number(row['prefill_seconds'], 2)} s over {number(row['requests'])} unique prompts · vLLM metrics"))
+    lines.append((0, "Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
                      "Latest-request readings need a verified request match."))
     return title, lines
 
@@ -453,7 +569,8 @@ def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, 
     for window in users.get("windows", []):
         if window.get("phase") != "measurement":
             continue
-        add(0, f"{window['population']} users · {window.get('duration_seconds', 0):.3g} / {window['planned_duration_seconds']:g} planned seconds")
+        add(0, f"{window['population']} users · {plain_number(window.get('duration_seconds', 0))} / "
+               f"{window['planned_duration_seconds']:,g} planned seconds")
         if window.get("role"):
             add(1, " · ".join(str(window[key]) for key in ("scenario", "role", "trigger", "heavy_profile") if window.get(key)))
         if counts := window.get("offer_accounting"):
@@ -509,15 +626,15 @@ def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, 
                 add(2, f"{reason}")
         for user in window.get("users", []):
             rate = user.get("output_tokens_per_second")
-            delivery = f"{rate:.3g} tok/s" if rate is not None else "unknown tok/s"
+            delivery = quantity(rate, "tok/s") if rate is not None else "unknown tok/s"
             outcome = user.get("outcomes", {})
             latency = user.get("latency", {})
             first = latency.get("ready_first_answer_ms", {}).get("p95")
             completion = latency.get("ready_completion_ms", {}).get("p95")
-            timing = " / ".join(f"{value:.3g}" if value is not None else "unknown" for value in (first, completion))
+            timing = " / ".join(quantity(value, "ms") if value is not None else "unknown" for value in (first, completion))
             add(1, f"{user['user_id']} · {user['profile']} · {user['status']} · {delivery} · "
                    f"{outcome.get('completed', 0)}/{outcome.get('attempted', 0)} completed · "
-                   f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} ms · "
+                   f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} · "
                    f"{user.get('coverage', {}).get('status', 'unknown')}")
             for item in user.get("conversations", []) if detail else ():
                 add(2, f"Conversation {item['id']} · {item['mode']} · "
@@ -569,8 +686,11 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     reference_verdict = comparison["reference"].get("acceptance") or "not recorded"
     lines: list[SectionLine] = [(0, f"{verdict} · current acceptance: {comparison['current_acceptance']} "
                                    f"· reference acceptance: {reference_verdict}")]
+    lines.extend((1, sentence) for sentence in comparison.get("load_levels", []))
     if comparison["comparison_status"] == "inconclusive":
         lines.append((0, comparison["reason"]))
+    if improvement := comparison.get("improvement"):
+        lines.append((0, improvement))
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"
@@ -612,4 +732,5 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill,
+    "tool_attempts": _tool_attempts}

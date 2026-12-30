@@ -15,6 +15,7 @@ from .models import (
     CheckResult, Limits, RequestRecord, ScaleDownConfig, ScaleDownEvidence,
     ScaleDownInventory, ScaleDownLifecycleFact, ScaleDownSnapshot, ScaleDownSubresult,
 )
+from .message_content import without_quoted_images
 from .request_outcome import preparation_failure_reason, request_outcome
 from .timing import configured_metrics, qualify, qualified_violations, threshold
 from .traffic import _timing
@@ -549,7 +550,8 @@ def ingest_deployment(run, target, evidence):
                 limit("Invalid collected lifecycle snapshot.")
                 continue
             if len(evidence.snapshots) < MAX_SCALE_DOWN_SNAPSHOTS:
-                evidence.snapshots.append(snapshot)
+                # Its IDs are compared with those of requests, which are cleaned too, and published during the run.
+                evidence.snapshots.append(without_quoted_images(snapshot, run.images))
                 changed = True
             else:
                 limit("Lifecycle snapshot limit reached.")

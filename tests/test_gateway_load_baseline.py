@@ -18,7 +18,8 @@ from tests.test_load_test_phase_a import config
 async def test_policy_does_not_spend_load_reserve_for_sessions_and_tools(monkeypatch):
     raw = config().model_dump()
     raw.update(checks=["load", "sessions", "tools", "gateway_policy"], stream=False, retention="all", max_requests=6,
-               sessions={"sessions": 1, "modes": ["fixed"], "turns": ["Name", "Recall"]}, limits={"min_samples": 2})
+               sessions={"sessions": 1, "modes": ["fixed"], "turns": ["Name", "Recall"]}, limits={"min_samples": 2},
+               test_options={"tools": {"samples": 1}})
     raw["gateway_policy"] = {"affected_identity": "limited", "users": [
         {"identity": "limited", "requests": 3, "rpm": 2}, {"identity": "peer", "requests": 3, "rpm": 3}]}
     raw["targets"][0].update(api_key_env="SHARED", test_identities={

@@ -21,6 +21,7 @@ from giraffe.models import CheckResult, GatewayEvidence, RequestSpec, RunConfig,
 from giraffe.planning import request_plan
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
 from giraffe.runner import _Run, _checks, run_suite
+from giraffe.stop_cause import StopSignal
 from tests.reasons import assert_reason_codes, assert_reasons
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_attribution import config, immediate_spend_polls, spend_page
@@ -561,10 +562,14 @@ async def test_run_deadline_during_attribution_preflight_preserves_configured_pr
     assert len(report.requests) == 1 and report.requests[0].identity is None
 
 
+@pytest.mark.parametrize("kind,abort_reason,code,params", [
+    ("user", "cancelled by user", "run_stopped_by_user", {}),
+    ("shutdown", "server shut down", "run_stopped", {"stop_kind": "shutdown"})], ids=["user", "shutdown"])
 @pytest.mark.parametrize("preflight", [False, True])
-def test_stop_while_building_spend_reader_sends_no_get(monkeypatch, local_tokenizer, preflight):
+def test_stop_while_building_spend_reader_sends_no_get(
+        monkeypatch, local_tokenizer, preflight, kind, abort_reason, code, params):
     async def scenario():
-        stop = asyncio.Event()
+        stop = StopSignal()
 
         async def observer(request, rows):
             return spend_page(request, rows)
@@ -575,7 +580,7 @@ def test_stop_while_building_spend_reader_sends_no_get(monkeypatch, local_tokeni
         def build_client(**kwargs):
             client = original(**kwargs)
             if httpx.Headers(kwargs.get("headers")).get("authorization") == "Bearer secret-OBSERVER":
-                stop.set()
+                stop.request(kind)
             return client
 
         monkeypatch.setattr(httpx, "AsyncClient", build_client)
@@ -586,15 +591,16 @@ def test_stop_while_building_spend_reader_sends_no_get(monkeypatch, local_tokeni
 
         report = await run_suite(cfg, stop_event=stop)
         check = next(item for item in report.checks if item.id == "gateway_attribution")
-        assert report.abort_reason == "cancelled by user" and not reads
+        assert report.abort_reason == abort_reason and not reads
         assert check.metrics["planned_requests"] == 2
         assert check.metrics["observed_requests"] == (0 if preflight else 2)
         assert check.metrics["collection_attempts"] == 0
         assert ("reader preflight" if preflight else "evidence collection") in check.finding_summary
-        assert_reasons(check, "run_stopped_by_user", sentence=(
-            "The user stopped the run during the gateway spend-log reader preflight." if preflight
-            else "Gateway evidence collection was interrupted."))
-        assert_reason_codes(check, ["run_stopped_by_user"])
+        assert_reasons(check, code, **params, sentence=(
+            "Gateway evidence collection was interrupted." if not preflight
+            else "The user stopped the run during the gateway spend-log reader preflight." if kind == "user"
+            else "A shutdown stopped the run during the gateway spend-log reader preflight."))
+        assert_reason_codes(check, [code])
         assert len(report.requests) == (1 if preflight else 2)
 
     run_virtual(monkeypatch, scenario())
@@ -2204,26 +2210,27 @@ def test_duration_limit_preserves_only_shared_work_completed_before_gateway_phas
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("kind,abort_reason", [("user", "cancelled by user"), ("shutdown", "server shut down")])
 @pytest.mark.parametrize("targets,stop_during", [(1, "gateway_fast"), (2, "gateway"), (2, "shared")])
-def test_user_stop_preserves_only_shared_work_completed_before_gateway_phase(
-        monkeypatch, local_tokenizer, tmp_path, targets, stop_during):
+def test_requested_stop_preserves_only_shared_work_completed_before_gateway_phase(
+        monkeypatch, local_tokenizer, tmp_path, targets, stop_during, kind, abort_reason):
     async def scenario():
         client_class = httpx.AsyncClient
         original_send = client_class.send
-        stop = asyncio.Event()
+        stop = StopSignal()
         stop_in_gateway = stop_during.startswith("gateway")
 
         async def saved_run(*, mixed):
             async def observer(request, rows):
                 if mixed and stop_in_gateway and rows:
-                    stop.set()
+                    stop.request(kind)
                     if stop_during == "gateway":
                         await asyncio.Event().wait()
                 return spend_page(request, rows)
 
             async def send(client, request, **kwargs):
                 if mixed and stop_during == "shared" and request.method == "POST" and request.url.host == "second":
-                    stop.set()
+                    stop.request(kind)
                     await asyncio.Event().wait()
                 return await original_send(client, request, **kwargs)
 
@@ -2243,7 +2250,7 @@ def test_user_stop_preserves_only_shared_work_completed_before_gateway_phase(
 
         baseline = await saved_run(mixed=False)
         current = await saved_run(mixed=True)
-        assert current.abort_reason == "cancelled by user" and current.overall == "inconclusive"
+        assert current.abort_reason == abort_reason and current.overall == "inconclusive"
         assert current.observations.get("user_stop_scope") == ("gateway" if stop_in_gateway else None)
         if stop_in_gateway:
             attribution = next(check for check in current.checks if check.id == "gateway_attribution")

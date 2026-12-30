@@ -30,6 +30,7 @@ from .answer_evaluation import (
     evaluate_answer_counts,
     evaluate_pack,
     pack_verdict,
+    reply_overlap,
     select_answer_records,
 )
 from .check_catalog import CHECK_CATALOG
@@ -58,6 +59,7 @@ from .check_verdicts import (
     mechanism_remedy,
     misses,
     misses_text,
+    one_answer_remedy,
     parallel_remedy,
     remedy_engine,
     user_stop_summary,
@@ -87,6 +89,7 @@ from .fixtures import (
 from .fixtures import builtin_fixtures as _builtin_fixtures
 from .identities import gateway_identities_only
 from .local_tokenizer import TokenizerUnavailable
+from .message_content import image_data, without_quoted_images
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
@@ -118,6 +121,7 @@ from .pack_results import (
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
+from .question_stack import question_images
 from .request_pack import pack_identity, pack_preview, pack_specs
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
@@ -139,6 +143,7 @@ from .stats import cannot_meet_correctness as _cannot_meet_correctness  # noqa: 
 from .stats import percentile as percentile
 from .stats import request_stats as _stats
 from .stop_cause import StopCause as StopCause
+from .stop_cause import StopSignal
 from .stop_cause import cause_of as cause_of
 from .stop_cause import finished_fields as finished_fields
 from .stop_cause import latch_cause as latch_cause
@@ -252,11 +257,14 @@ def _reasoning_budget(record) -> bool:
     return reasoning_budget(record)
 
 
-def model_identity_warnings(config: RunConfig, records: list[RequestRecord]) -> list[str]:
+def model_identity_warnings(config: RunConfig, records: list[RequestRecord], *, every_name: bool = False) -> list[str]:
+    """Warn about reported models that weren't requested. ``every_name`` includes names that a later stream event
+    replaced, which saved records don't keep."""
     warnings = []
     for target in config.targets:
-        observed = sorted({r.observed_model for r in records
-                           if r.target == target.name and r.observed_model and r.observed_model != target.model})
+        observed = sorted({name for r in records if r.target == target.name
+                           for name in (r._observed_models if every_name else {r.observed_model})
+                           if name and name != target.model})
         if observed:
             warnings.append(f"Target {target.name} requested model {target.model!r}, but responses reported "
                             + ", ".join(repr(name[:256]) for name in observed[:8])
@@ -304,9 +312,9 @@ def builtin_fixtures(config):
             for key, specs in fixtures.items()}
 
 
-def latch_report_cancellation(report, *, replace_soft: bool = True) -> StopCause:
+def latch_report_cancellation(report, kind: str = states.STOP_KIND_CANCELLED, *, replace_soft: bool = True) -> StopCause:
     """Apply the cancellation fallback through the same first-wins table."""
-    cause = latch_cause(cause_of(report), states.STOP_KIND_CANCELLED, replace_soft=replace_soft)
+    cause = latch_cause(cause_of(report), kind, replace_soft=replace_soft)
     report.observations["stop_cause"] = asdict(cause)
     report.abort_reason = cause.text
     return cause
@@ -350,14 +358,19 @@ class _Run:
         self.config = config
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
-        self.progress = progress
-        self.stop = stop_event or asyncio.Event()
-        self.start = clock.monotonic()
-        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         self.load_custom_specs: list[RequestSpec] = []
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.images = image_data(message for spec in questions for message in spec.messages)
+        for spec in questions:
+            spec.prepare_images()
+        self.progress = progress
+        self.stop = stop_event or StopSignal()
+        # After the questions are prepared: large images can take seconds, which no timing or limit may include.
+        self.start = clock.monotonic()
+        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency
@@ -394,6 +407,8 @@ class _Run:
         self.dispatch_stopped = asyncio.Event()
         self.limits_reached = set()
         self.request_limit_scopes: set[str] = set()
+        # Targets denied a request because their share of the budget was used up, before any other stop.
+        self.budget_refused_targets: set[str] = set()
         self.concurrency_limit_scopes: set[str] = set()
         self.duration_limit_scope: str | None = None
         self._gateway_only_phase = False
@@ -425,6 +440,9 @@ class _Run:
             self.quotas = {t.name: base + (i < extra) for i, t in enumerate(config.targets)}
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
+        self.placement_named: dict[str, dict[str, set[str]]] = {}
+        self.runtime_facts: dict[str, dict[str, list]] = {t.name: {"start": [], "end": []} for t in config.targets
+                                                          if t.deployment.expected_placement}
         self.unfinished = defaultdict(set)
         self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
@@ -477,7 +495,7 @@ class _Run:
 
     @property
     def user_stop_scope(self) -> str | None:
-        return self.stop_cause.scope if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_USER else None
+        return self.stop_cause.scope if self.reason in states.STOP_REQUEST_REASONS else None
 
     def _latch_stop(self, kind: str, text: str | None = None, *, scope: str | None = None,
                     replace_soft: bool = True) -> bool:
@@ -487,6 +505,12 @@ class _Run:
         self.stop_cause = cause
         self.stop_cause_sink(asdict(cause))
         return True
+
+    def _latch_requested_stop(self) -> bool:
+        """Latch the stop somebody asked for; only our own signal says who, so a caller's event means the user."""
+        kind = self.stop.kind if isinstance(self.stop, StopSignal) else None
+        return self.stop.is_set() and self._latch_stop(kind or states.STOP_KIND_USER,
+                                                       replace_soft=not self.inference_finished)
 
     def externally_cut_host_requests(self) -> dict[str, int]:
         if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_CANCELLED:
@@ -584,10 +608,14 @@ class _Run:
                      if k not in {"target", "completed", "sent", "load_workload_summary"}})
 
     def condition_reason(self, target, fallback=states.CONDITION_STOP_EARLY):
-        stop_kind = states.STOP_REASON_KIND.get(getattr(self, "reason", None))
-        if self.stop.is_set() or stop_kind == states.STOP_KIND_USER:
+        reason = getattr(self, "reason", None)
+        stop_kind = states.STOP_REASON_KIND.get(reason)
+        # The event and the clock speak only until a hard cause is latched.
+        undecided = reason is None or stop_kind in states.STOP_SOFT_KINDS
+        if (stop_kind in {states.STOP_KIND_USER, states.STOP_KIND_SHUTDOWN, states.STOP_KIND_CANCELLED}
+                or undecided and self.stop.is_set()):
             return states.CONDITION_STOP_RUN
-        if clock.monotonic() >= self.deadline or stop_kind == states.STOP_KIND_DURATION:
+        if stop_kind == states.STOP_KIND_DURATION or undecided and clock.monotonic() >= self.deadline:
             return states.CONDITION_STOP_TIME_LIMIT
         if self.remaining(target) == 0 or stop_kind == states.STOP_KIND_REQUEST_BUDGET:
             return states.CONDITION_STOP_REQUEST_BUDGET
@@ -601,7 +629,8 @@ class _Run:
             return
         row["not_sent"] = max(0, row["planned"] - row["sent"]) if row["planned"] is not None else None
         reason = reason or row["reason"]
-        row["reason"] = reason or (self.condition_reason(target) if row["not_sent"] else None)
+        not_started = row["planned"] is not None and row["started"] < row["planned"]
+        row["reason"] = reason or (self.condition_reason(target) if not_started else None)
         row["status"] = "finished"
         if load_point_result is not None:
             row["load_point_result"] = dict(load_point_result)
@@ -778,7 +807,7 @@ class _Run:
             return rc.reason("budget_limited")
         if kind == states.STOP_KIND_ERROR_THRESHOLD:
             return rc.reason("error_threshold_reached", max_errors=self.config.stop_after_errors)
-        if kind in {states.STOP_KIND_CANCELLED, states.STOP_KIND_RATE_LIMIT}:
+        if kind in {states.STOP_KIND_SHUTDOWN, states.STOP_KIND_CANCELLED, states.STOP_KIND_RATE_LIMIT}:
             return rc.reason("run_stopped", stop_kind=kind)
         return None
 
@@ -867,7 +896,9 @@ class _Run:
             return
         from .deployment import model_placement
         self.placement_tasks[target.name] = asyncio.create_task(
-            model_placement(target, self.config, deadline=self.deadline, stop=self.stop))
+            model_placement(target, self.config, deadline=self.deadline, stop=self.stop,
+                            **({"named": self.placement_named.setdefault(target.name, {})}
+                               if target.deployment.expected_placement else {})))
 
     async def request(self, target, client, spec, event=None, on_start=None, timeout_override=None,
                       *, slot_reserved=False, budget_reserved=False, deadline_override=None,
@@ -1105,7 +1136,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             run.unfinished[target.name].update(enabled)
             return
         run.observations[target.name]["deployment"] = await deployment.snapshot(target, config, run.deadline, run.stop,
-                    **({"run_start": run.start} if "scale_down" in config.checks else {}))
+                    **({"run_start": run.start} if "scale_down" in config.checks else {}),
+                    **({"runtime_facts": run.runtime_facts[target.name]["start"]} if target.name in run.runtime_facts else {}))
         run.observations[target.name]["deployment"]["model_residency"] = {
             states.RESIDENCY_BEFORE_PREPARATION: run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
             states.RESIDENCY_AFTER_PREPARATION: deployment.unknown_residency(target, "Preparation did not reach the second observation."),
@@ -1126,6 +1158,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if (defer_attribution or defer_policy or defer_access) and (context := getattr(client, "tls_context", None)) is not None:
                 run.deferred_tls_contexts[target.name] = context
             client.logprob_budget = run.logprob_budget
+            client.images = run.images
             client.on_response = lambda: run.endpoint_response(target.name)
             data = run.observations[target.name]["serving_telemetry"]
             data["host_configured"] = bool(target.host_metrics_url)
@@ -1323,7 +1356,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             current = run.observations[target.name]["deployment"]
             if current and (target.deployment.discovery != "none" or target.deployment.collector_url):
                 end = await deployment.snapshot(target, config, run.deadline, run.stop,
-                    **({"run_start": run.start} if "scale_down" in config.checks else {}))
+                    **({"run_start": run.start} if "scale_down" in config.checks else {}),
+                    **({"runtime_facts": run.runtime_facts[target.name]["end"]} if target.name in run.runtime_facts else {}))
                 run.observations[target.name]["deployment_history"].append(end)
                 observations = [current, *run.observations[target.name]["deployment_history"]]
                 initial_signature = deployment.observed_signature(current)
@@ -1635,6 +1669,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 restart_blocker=None, client_error=None, pack_active=pack_active,
                 scoring_disabled=check_id == "correctness" and not all(spec.answer_checked for spec in run.pack_specs),
             )
+            replies = reply_overlap([r for r in records if r.scenario == "pack_loaded"] if pack_active else records,
+                                    config.concurrency, scheduling_delay_windows(run))
+            if replies and check_id == "correctness":
+                # A concurrency caveat already states the limit and the finding.
+                metrics["reply_overlap"] = {key: value for key, value in replies.items()
+                                            if key != "text" or "concurrency_evidence" not in assessed}
             metrics.update(assessed)
             metrics["fixtures"] = sorted({r.fixture_id for r in records})
             if status == "fail":
@@ -1644,7 +1684,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 summary = summary.removesuffix(".") + "; " + misses_text(shown) + "."
                 detail = "" if pack_active else _concurrency_role(run, metrics, records, warm, all_records)
             if "concurrency_evidence" in metrics:
-                caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target))
+                caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target), overlap=replies)
         elif check_id == "cancellation":
             from .stress_evaluation import evaluate_cancellation
             options = run.config.effective_check("cancellation")
@@ -1733,22 +1773,28 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                                                                "budget_limited", "time_limited"})
         stopped_short_of_samples = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                                     and check.metrics.get("reason_code") == "insufficient_timing_samples")
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_USER:
+        if (interrupted or stopped_short_of_samples) and stop_kind in {states.STOP_KIND_USER, states.STOP_KIND_SHUTDOWN}:
             from .planning import count_plan
             plan = count_plan(run.config)
             planned = plan["planned_total"]
             if planned is None:
                 planned = run.config.max_requests
-            check.summary = user_stop_summary(len(run.records), planned)
+            check.summary = user_stop_summary(
+                len(run.records), planned,
+                "Stopped by you" if stop_kind == states.STOP_KIND_USER else "Stopped by a shutdown")
             if check.id in {"first_output", "correctness"}:
                 check.finding_summary = check.summary
-            # The sentence counts retained records; the reason counts charged sends, the plan's unit.
-            sent = run.sent_total(charged=True)
-            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
-                                    if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
-                                    check.reasons)
+            if stop_kind == states.STOP_KIND_USER:
+                # The sentence counts retained records; the reason counts charged sends, the plan's unit.
+                sent = run.sent_total(charged=True)
+                check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
+                                        if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
+                                        check.reasons)
+            else:
+                check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and check.id not in {"load", "recovery"} and (
+                stop_kind == states.STOP_KIND_REQUEST_BUDGET or target.name in run.budget_refused_targets):
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget
@@ -1824,7 +1870,7 @@ def _deadline_guidance(config):
     minimum = _deadline_remediation(config).get("minimum")
     if minimum is not None:
         return f"Raise --max-duration (max_duration_seconds) to at least {minimum} seconds or select fewer checks."
-    current = f" (current {config.max_duration_seconds:.3g} s)" if config.max_duration_seconds is not None else ""
+    current = f" (current {config.max_duration_seconds:,g} s)" if config.max_duration_seconds is not None else ""
     return f"Increase --max-duration{current} or select fewer checks."
 
 
@@ -2077,9 +2123,12 @@ def _verdict_summary(check, config, records, budget, engine=None):
                     "The recorded streaming/client timing did not expose overlapping answers; server concurrency is unverified."
                     if config.stream else " Plain words: streaming was disabled, so answers could not be checked under concurrent load; server parallelism is unverified.")
         # The shared engine-aware remedy: names a setting only for an engine Giraffe identified directly.
-        remedy = (parallel_remedy(engine, metrics.get("configured_concurrency") or config.concurrency).rstrip(".")
-                  + ("" if config.stream else " with streaming on (stream: true, omit --no-stream)")
-                  + "; or rerun with --simultaneous-limit 1 --default-concurrency 1 to check answers sequentially, which does not test concurrent load")
+        if metrics.get("scored") == 1:
+            remedy = one_answer_remedy(config.stream).rstrip(".")
+        else:
+            remedy = (parallel_remedy(engine, metrics.get("configured_concurrency") or config.concurrency).rstrip(".")
+                      + ("" if config.stream else " with streaming on (stream: true, omit --no-stream)"))
+        remedy += "; or rerun with --simultaneous-limit 1 --default-concurrency 1 to check answers sequentially, which does not test concurrent load"
     elif check.status == "inconclusive" and (reason == "client_delayed" or (
             reason is None and "scheduling delay" in text and metrics.get("timing_quality", {}).get("status") == "client_delayed")):
         remedy = "rerun from an idle load-generator machine and reduce competing client work so streaming timing can be measured"
@@ -2289,6 +2338,27 @@ def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: R
     return report
 
 
+def attach_memory_sampler(run: _Run, sampler: PhaseSampler) -> Callable[[], None]:
+    """Stop the run once sampled RAM growth passes max_memory_mb. The returned function applies queued samples."""
+    loop = asyncio.get_running_loop()
+    run.rss_at_start_bytes = sampler.initial_rss_bytes
+    samples = []
+
+    def consume_samples():
+        with sampler._lock:
+            pending, samples[:] = samples[:], []
+        for rss, unfinished in pending:
+            run.memory_sample(rss, unfinished)
+
+    def sampled(rss):
+        samples.append((rss, tuple(run.pending_checks)))
+        loop.call_soon_threadsafe(consume_samples)
+
+    with sampler._lock:
+        sampler.on_sample = sampled
+    return consume_samples
+
+
 async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, starting_memory,
                      on_scale_down_control=None, preflight_counts=None) -> RunReport:
     """Run the built-in suite with one shared load budget and preserve partial evidence."""
@@ -2312,8 +2382,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             outer_cancellation = exc
             # Internally setting the event for cleanup must not attribute a
             # timeout or forced task cancellation to an explicit user stop.
-            run._latch_stop(states.STOP_KIND_USER if run.stop.is_set() else states.STOP_KIND_CANCELLED,
-                            replace_soft=not run.inference_finished)
+            if run.stop.is_set():
+                run._latch_requested_stop()
+            else:
+                run._latch_stop(states.STOP_KIND_CANCELLED, replace_soft=not run.inference_finished)
             run.stop.set()
 
     public_config = config.model_copy(deep=True)
@@ -2354,19 +2426,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if on_scale_down_control:
             on_scale_down_control(run.scale_down_control)
     run.preparation_residency = residency
-    loop = asyncio.get_running_loop()
-    run.rss_at_start_bytes = sampler.initial_rss_bytes
-    samples = []
-    def consume_samples():
-        with sampler._lock:
-            pending, samples[:] = samples[:], []
-        for rss, unfinished in pending:
-            run.memory_sample(rss, unfinished)
-    def sampled(rss):
-        samples.append((rss, tuple(run.pending_checks)))
-        loop.call_soon_threadsafe(consume_samples)
-    with sampler._lock:
-        sampler.on_sample = sampled
+    consume_samples = attach_memory_sampler(run, sampler)
     run.emit("run_started")
     sampler.sample()
     consume_samples()
@@ -2488,7 +2548,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         # Evaluation is outside every target's lifetime, telemetry task and
         # generator monitor. Inference budgets do not shorten this phase.
         evaluation = asyncio.create_task(judge_records(
-            config, run.records, run.pack_specs, stop_event=run.stop,
+            config, run.records, run.pack_specs, images=run.images, stop_event=run.stop,
             progress=lambda event: run.emit(**event, phase="judging"),
         ))
         async def memory_watch():
@@ -2509,8 +2569,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             stopped.cancel()
             memory_monitor.cancel()
             await asyncio.gather(stopped, memory_monitor, return_exceptions=True)
-        if run.stop.is_set():
-            run._latch_stop(states.STOP_KIND_USER, replace_soft=not run.inference_finished)
+        run._latch_requested_stop()
         failures = Counter((record.target, record.condition_id) for record in run.records if _request_failed(record))
         for key, row in run.conditions.items():
             if row["failed"] != failures[key]:
@@ -2532,6 +2591,11 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     target_abort_reasons = {target: health["abort_reason"] for target, health in run.endpoint_health.items()
                            if health["abort_reason"]}
     apply_interruptions(run, checks, target_abort_reasons)
+    if any(target.deployment.expected_placement for target in config.targets):
+        from .placement_check import evaluate_placement
+        checks.extend(evaluate_placement(config, target, run.observations[target.name], run.records,
+                                         run.placement_named.get(target.name, {}), run.runtime_facts[target.name])
+                      for target in config.targets if target.deployment.expected_placement)
     gateway_conditions = []
     for check in checks:
         if check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS:
@@ -2684,9 +2748,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
                      overall=overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
-                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest, checks=checks,
-                     requests=run.records, warnings=warnings, observations=observations,
-                     abort_reason=verdict_reason, limits_reached=sorted(run.limits_reached))
+                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest,
+                     requests=run.records, limits_reached=sorted(run.limits_reached),
+                     # Results can quote server text that is in no request, such as a runtime version or a model name
+                     # kept for comparison. Requests are already clean, and the manifest holds only the configuration.
+                     **without_quoted_images({"checks": checks, "warnings": warnings, "observations": observations,
+                                              "abort_reason": verdict_reason}, run.images))
     if outer_cancellation is not None:
         # Callers can send the partial report through the existing writer even
         # when asyncio.timeout converts this cancellation into TimeoutError.

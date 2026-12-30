@@ -21,6 +21,9 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
+from .display_format import plain_number
+from .fixtures import remove_quoted_images
+from .message_content import text_chars
 from .models import (PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord,
                      ServiceTiming, SHARED_BASELINE_EXCLUDED_WORKLOADS)
 from .response_evaluation import timeout_exempt_scenario
@@ -38,6 +41,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("giraffe.runner")
 _RATE_LIMIT_FALLBACK_SECONDS = 1.0
+# Latched stop causes that decide a cut request, as (termination reason, error code). Other causes keep the
+# request's own reason: a forced cancellation is not the user's, and endpoint aborts belong to one target.
+_REQUEST_STOPS = {
+    states.STOP_KIND_USER: ("user_stop", rc.USER_STOP),
+    states.STOP_KIND_SHUTDOWN: ("server_shutdown", rc.SERVER_SHUTDOWN),
+    states.STOP_KIND_DURATION: ("run_duration_limit", rc.RUN_DURATION_LIMIT),
+    states.STOP_KIND_MEMORY: ("memory_limit", rc.MEMORY_LIMIT),
+    states.STOP_KIND_ERROR_THRESHOLD: ("error_threshold", rc.ERROR_THRESHOLD),
+    states.STOP_KIND_RATE_LIMIT: ("rate_limit_threshold", rc.RATE_LIMIT_THRESHOLD),
+}
 _LLAMACPP_BUILD = re.compile(r"b[0-9]+-[0-9a-f]+")
 _transport_sent_callback = ContextVar("giraffe_transport_sent_callback", default=None)
 _request_budget_slot = ContextVar("giraffe_request_budget_slot", default=None)
@@ -190,6 +203,8 @@ def allowed(run: _Run, target: str, *, gateway_probe: bool = False) -> bool:
     remaining = run.remaining(target)
     if remaining == 0:
         run.mark_request_limit(gateway_probe=gateway_probe)
+        if reason in {None, states.STOP_REQUEST_BUDGET}:
+            run.budget_refused_targets.add(target)
     if run.config.max_requests is not None and run.budget_used >= run.config.max_requests:
         run._latch_stop(states.STOP_KIND_REQUEST_BUDGET)
     return not reason and not run.reason and (remaining is None or remaining > 0)
@@ -443,6 +458,10 @@ async def request(
     guard_admission = admission_deadline is not None and (budget_reserved or prepared_admission)
     guard_transport = ((rate_limit_control and observes_headers) or
                        (guard_admission and getattr(client, "_supports_dispatch_guard", False) is True))
+    sent_observer = getattr(client, "_supports_sent_observer", False) is True
+    # Guarded attempts start at hand-off. An unguarded identity request
+    # can own a slot before the client has prepared the HTTP request.
+    defer_condition_send = sent_observer and not guard_transport
     defer_attempt = admission_deadline is not None or guard_transport
     cooldown_target = target.name if rate_limit_control and not budget_reserved else None
     async with run.slot(slot_reserved, slot_deadline, cooldown_target, gateway_probe=gateway_probe) as admitted, _request_identity(run):
@@ -463,7 +482,7 @@ async def request(
             run.attempted += 1
         output_cap = spec.max_tokens if spec.max_tokens is not None else run.config.max_output_tokens
         request_parameters = {**(request_parameters or {}),
-            "input_chars": spec.input_chars or sum(len(str(message.get("content") or "")) for message in spec.messages),
+            "input_chars": spec.input_chars or sum(text_chars(message.get("content")) for message in spec.messages),
             "request_timeout_seconds": spec.request_timeout_seconds or run.config.request_timeout_seconds,
             "output_tokens": output_cap, "requested_input_tokens": spec.requested_input_tokens}
         condition, condition_id = run._request_condition(target, spec, request_parameters)
@@ -498,8 +517,8 @@ async def request(
         failure = None
         task = asyncio.current_task()
         cancellations = task.cancelling()
-        pending_start = None
-        start_progress_error = None
+        pending_start = pending_send = None
+        progress_error = None
         completed_before_progress = None
         overlap = 0
 
@@ -533,13 +552,17 @@ async def request(
                       requested_input_tokens=spec.requested_input_tokens,
                       condition_id=condition_id, condition_summary=dict(condition) if condition else None)
 
-        def emit_scheduled_start():
-            nonlocal pending_start, start_progress_error
-            pending_start = None
+        def emit_scheduled_progress(callback):
+            nonlocal pending_start, pending_send, progress_error
+            pending_start = pending_send = None
             try:
-                emit_start()
+                callback()
             except (Exception, asyncio.CancelledError) as exc:
-                start_progress_error = exc
+                progress_error = exc
+
+        def emit_send():
+            run.emit("condition_sent", target.name, spec.scenario,
+                     condition_id=condition_id, condition_summary=dict(condition))
 
         def request_budget():
             nonlocal timeout_override, intentional_deadline_applies, global_deadline, timeout
@@ -553,6 +576,11 @@ async def request(
             global_deadline = remaining <= min(request_timeout, timeout_override or request_timeout)
             timeout = max(.001, min(request_timeout, timeout_override or request_timeout, remaining))
             return timeout
+
+        def note_condition_sent():
+            condition["sent"] += 1
+            if condition["planned"] is not None:
+                condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
 
         def begin_attempt():
             nonlocal started, started_at, request_slot, budget_request_slot, token, pending_start
@@ -585,11 +613,10 @@ async def request(
                 run.counted_attempted += 1
                 _request_budget_slot.set((run, budget_request_slot))
             if condition is not None:
-                condition["sent"] += 1
+                if not defer_condition_send:
+                    note_condition_sent()
                 condition["started"] += 1
                 condition["running"] += 1
-                if condition["planned"] is not None:
-                    condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
             run.counts[target.name] += 1
             run.active[key] += 1
             run.peak[key] = max(run.peak[key], run.active[key])
@@ -601,19 +628,24 @@ async def request(
                     # An admitted request enters transport before yielding to
                     # public progress. A synchronous observer cannot hold it
                     # past the checked admission boundary before dispatch.
-                    pending_start = task.get_loop().call_soon(emit_scheduled_start)
+                    pending_start = task.get_loop().call_soon(emit_scheduled_progress, emit_start)
                 else:
                     emit_start()
 
         def note_transport_sent():
-            nonlocal sent
+            nonlocal sent, pending_send
             already_sent = sent
             run.note_sent(target.name, budget_exemption)
             sent = True
             if not already_sent:
+                if condition is not None and defer_condition_send:
+                    note_condition_sent()
+                    # A deferred start already carries the send. Otherwise refresh
+                    # live and journal counts without blocking transport on progress.
+                    if run.progress and pending_start is None:
+                        pending_send = task.get_loop().call_soon(emit_scheduled_progress, emit_send)
                 host_memory.note_activity(run.host_tracker, target.name, started=True)
 
-        sent_observer = getattr(client, "_supports_sent_observer", False) is True
         if sent_observer and client.on_sent is not _observe_transport_sent:
             client.on_sent = _observe_transport_sent
         sent_observer_token = _transport_sent_callback.set(note_transport_sent)
@@ -721,25 +753,24 @@ async def request(
             if token is not None:
                 run.active[key] -= 1
                 overlap = run.inflight.finish(target.name, token)
+            if pending_send is not None:
+                # Immediate completions publish the same counts themselves.
+                pending_send.cancel()
             if pending_start is not None:
                 # An immediate transport result must still emit its start
                 # before the terminal progress event.
                 completed_before_progress = run._now(), (clock.monotonic()-run.start)*1000
                 pending_start.cancel()
-                emit_scheduled_start()
+                emit_scheduled_progress(emit_start)
         # The transport catches cancellation to preserve partial output. Restore
         # propagation here, after completing the record and its live condition.
         transport_interrupted = transport_cancel_requested and record.status == states.REQUEST_CANCELLED
         if task.cancelling() > cancellations and failure is None:
             failure = asyncio.CancelledError()
             record.status, record.valid = "cancelled", False
-        failure = failure or start_progress_error
+        failure = failure or progress_error
         if isinstance(failure, asyncio.CancelledError):
             failure.giraffe_record = record
-        # A transport may catch cancellation to preserve partial streamed output.
-        if clock.monotonic() >= run.deadline and record.status == "cancelled":
-            record.error, record.error_code, record.exception_class = (
-                states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None)
         record.completed_at = completed_before_progress[0] if completed_before_progress else run._now()
         record.identity = spec.identity
         record.request_timeout_seconds = spec.request_timeout_seconds or run.config.request_timeout_seconds
@@ -759,38 +790,27 @@ async def request(
         # These transport statuses establish the stop cause before outcome derivation.
         if record.status in {"timeout", "cancelled"}:
             try:
-                reason = run.stop_reason(target.name)
+                run.stop_reason(target.name)
             except Exception:
                 if not isinstance(failure, asyncio.CancelledError):
                     raise
                 # stop_reason updates state before emitting run_stopping.
                 # Finish the terminal record even if that callback fails.
                 logger.exception("Progress callback failed during request cancellation")
-                reason = run.endpoint_health[target.name]["abort_reason"] or run.reason
-            if run.stop.is_set() or reason == states.STOP_CANCELLED_BY_USER:
-                record.termination_reason, record.termination_limit_seconds = "user_stop", None
+            kind = run.stop_cause.kind if run.stop_cause is not None else None
+            aborted = run.endpoint_health[target.name]["abort_reason"]
+            # This target's own abort explains its cut requests better than a failure count shared by all targets.
+            if kind in _REQUEST_STOPS and not (
+                    aborted and kind in {states.STOP_KIND_ERROR_THRESHOLD, states.STOP_KIND_RATE_LIMIT}):
+                record.termination_reason, latched_code = _REQUEST_STOPS[kind]
+                record.termination_limit_seconds = (
+                    run.config.max_duration_seconds if kind == states.STOP_KIND_DURATION else None)
                 record.error, record.error_code, record.exception_class = (
-                    states.STOP_CANCELLED_BY_USER, rc.USER_STOP, None)
-            elif clock.monotonic() >= run.deadline:
-                record.termination_reason = "run_duration_limit"
-                record.termination_limit_seconds = run.config.max_duration_seconds
-                record.error, record.error_code, record.exception_class = (
-                    states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None)
-            elif run.memory_limit_reached:
-                record.termination_reason, record.termination_limit_seconds = "memory_limit", None
-                record.error, record.error_code, record.exception_class = run.reason, rc.MEMORY_LIMIT, None
-            elif reason == states.STOP_ERROR_THRESHOLD:
-                record.termination_reason, record.termination_limit_seconds = "error_threshold", None
-                record.error, record.error_code, record.exception_class = (
-                    f"stopped after {run.config.stop_after_errors} request errors", rc.ERROR_THRESHOLD, None)
-            elif reason == states.STOP_RATE_LIMIT:
-                record.termination_reason, record.termination_limit_seconds = "rate_limit_threshold", None
-                record.error, record.error_code, record.exception_class = (
-                    states.STOP_RATE_LIMIT, rc.RATE_LIMIT_THRESHOLD, None)
-            elif run.endpoint_health[target.name]["abort_reason"]:
+                    f"stopped after {run.config.stop_after_errors} request errors"
+                    if kind == states.STOP_KIND_ERROR_THRESHOLD else run.reason, latched_code, None)
+            elif aborted:
                 record.termination_reason, record.termination_limit_seconds = "endpoint_unresponsive", run.config.unresponsive_for_seconds
-                record.error, record.error_code, record.exception_class = (
-                    run.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
+                record.error, record.error_code, record.exception_class = aborted, rc.ENDPOINT_UNRESPONSIVE, None
             elif intentional_deadline_expired():
                 record.termination_reason = "intentional_deadline"
                 record.termination_limit_seconds = timeout
@@ -830,12 +850,13 @@ async def request(
         record.intentional = intentional
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
                 and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
-                and run.suite_cancel_requested is not None and run.suite_cancel_requested()
+                and (run.suite_cancel_requested is not None and run.suite_cancel_requested()
+                     or run.stop_cause is not None and run.stop_cause.kind == states.STOP_KIND_CANCELLED)
                 and not cancelled_by_stop(record)):
             # A child can finish cancellation before the suite can latch its
             # stop cause. Remember which sent requests that cancellation cut.
             run.host_requests_cut_by_cancellation[target.name] += 1
-        propagating_error = False
+        propagating_error = keep_record = False
         try:
             try:
                 record = score(spec, record)
@@ -844,6 +865,9 @@ async def request(
             except Exception as exc:
                 failure = failure or exc
             finally:
+                # Judges, live progress and every saved file use the record only after this step.
+                remove_quoted_images(record, run.images)
+                keep_record = True
                 run.records.append(record)
                 run._observe_placement(target, record)
                 _qualify_prefill(run, target, record)
@@ -872,9 +896,6 @@ async def request(
                 reason = run.stop_reason(target.name)
                 # Stress phases can cancel their own requests while the run continues.
                 if reason or not run._stress(spec.scenario):
-                    if run.endpoint_health[target.name]["abort_reason"]:
-                        record.error, record.error_code, record.exception_class = (
-                            run.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                     run.mark_unfinished(target.name, run._scenario_checks(spec))
             budget_only = (bool(set(spec.check_ids) & {"prefix", "prefill", "sessions", "tools"})
                            and run._reasoning_budget(record))
@@ -923,6 +944,8 @@ async def request(
                     # without retaining any response or reasoning content.
                     request_snapshot.update(reasoning_stripped=True, error=record.error,
                                             error_code=record.error_code)
+                if record.tool_calls:
+                    request_snapshot["tool_calls_stripped"] = True
                 run.emit("request_completed", target.name, spec.scenario, status=record.status,
                           request_budget_exempt=budget_exempt, budget_request_slot=record._budget_request_slot,
                           condition_id=condition_id, condition_summary=dict(condition) if condition else None,
@@ -950,7 +973,8 @@ async def request(
                 logger.exception("Could not finalize terminal request %s", record.id)
             finally:
                 try:
-                    run.record_finished(record)
+                    if keep_record:
+                        run.record_finished(record)
                 except Exception:
                     logger.exception("Could not persist terminal request %s", record.id)
 
@@ -1041,28 +1065,28 @@ def memory_sample(run: _Run, rss, unfinished=None):
 
 def stop_reason(run: _Run, target: str | None = None) -> str | None:
     # A full offer budget must not hide a real stop during the drain.
-    user_latched = run.stop.is_set() and run._latch_stop(
-        states.STOP_KIND_USER, replace_soft=not run.inference_finished)
-    if clock.monotonic() >= run.deadline:
-        run.limits_reached.add("max_duration_seconds")
-        if run.duration_limit_scope is None:
-            run.duration_limit_scope = "gateway" if run._gateway_only_phase else "shared"
-        run._latch_stop(states.STOP_KIND_DURATION)
-    if run.config.unresponsive_after_failures:
-        for name in run.endpoint_health:
-            run._check_endpoint_watchdog(name)
-    if run.endpoint_health and all(health["abort_reason"] for health in run.endpoint_health.values()):
-        run._latch_stop(states.STOP_KIND_ENDPOINTS_UNRESPONSIVE,
-            "; ".join(health["abort_reason"] for health in run.endpoint_health.values()))
-    if run.errors >= run.config.stop_after_errors:
-        run._latch_stop(states.STOP_KIND_ERROR_THRESHOLD)
-    if run.rate_limit_threshold_reached:
-        run._latch_stop(states.STOP_KIND_RATE_LIMIT)
-    if (user_latched and run._gateway_only_phase
+    requested = run._latch_requested_stop()
+    if not run.inference_finished:  # Inference limits cannot stop judging or scoring.
+        if clock.monotonic() >= run.deadline:
+            run.limits_reached.add("max_duration_seconds")
+            if run.duration_limit_scope is None:
+                run.duration_limit_scope = "gateway" if run._gateway_only_phase else "shared"
+            run._latch_stop(states.STOP_KIND_DURATION)
+        if run.config.unresponsive_after_failures:
+            for name in run.endpoint_health:
+                run._check_endpoint_watchdog(name)
+        if run.endpoint_health and all(health["abort_reason"] for health in run.endpoint_health.values()):
+            run._latch_stop(states.STOP_KIND_ENDPOINTS_UNRESPONSIVE,
+                "; ".join(health["abort_reason"] for health in run.endpoint_health.values()))
+        if run.errors >= run.config.stop_after_errors:
+            run._latch_stop(states.STOP_KIND_ERROR_THRESHOLD)
+        if run.rate_limit_threshold_reached:
+            run._latch_stop(states.STOP_KIND_RATE_LIMIT)
+    if (requested and run.reason in states.STOP_REQUEST_REASONS and run._gateway_only_phase
             and all(check in SHARED_BASELINE_EXCLUDED_WORKLOADS for _, check in run.pending_checks)
             and all(checks <= SHARED_BASELINE_EXCLUDED_WORKLOADS for checks in run.unfinished.values())
             and not any(health["abort_reason"] for health in run.endpoint_health.values())):
-        # A user stop also skips judging, which the inference deadline allows.
+        # A requested stop also skips judging, which the inference deadline allows.
         run.stop_cause = replace(run.stop_cause, scope="gateway")
         run.stop_cause_sink(asdict(run.stop_cause))
     if run.stop_cause is not None and run.stop_cause.kind not in states.STOP_SOFT_KINDS and not run.stop_notified:
@@ -1082,7 +1106,7 @@ def check_endpoint_watchdog(run: _Run, target):
         since = health["first_attempt_seconds"]
     silence = clock.monotonic() - run.start - since if since is not None else 0
     if silence >= run.config.unresponsive_for_seconds:
-        health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {silence:.3g}s "
+        health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {plain_number(silence)}s "
             f"after {health['consecutive_failures']} consecutive failed requests")
         run.endpoint_abort_reasons[target] = rc.reason(
             "endpoint_unresponsive", silence_seconds=float(silence),

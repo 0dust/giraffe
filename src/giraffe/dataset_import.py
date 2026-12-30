@@ -160,7 +160,8 @@ def try_example_config(draft: ConfigDraft, fixture_id: str, target_name: str) ->
     else:
         # Project the selected GPU freshness setting before clearing test_options.
         values["metrics_max_age_seconds"] = draft.gpu_metrics_max_age_seconds()
-    selected_target["deployment"].update(discovery="none", collector_url=None, metadata_file=None)
+    selected_target["deployment"].update(discovery="none", expected_placement=None, collector_url=None,
+                                         metadata_file=None)
     values.update(targets=[selected_target], checks=["correctness"], max_requests=1,
                   restart_target=None, custom_fixtures=None, overlap_models=False,
                   request_pack={"version": 1, "cases": [case.model_dump(mode="json")]},

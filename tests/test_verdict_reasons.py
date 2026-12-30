@@ -239,6 +239,7 @@ VERDICT_FUNCTIONS = [
     ("check_finalization.py", "apply_preparation_blockers", None, "reasons"),
     ("check_finalization.py", "apply_client_errors", None, "reasons"),
     ("check_finalization.py", "apply_interruptions", None, "reasons"),
+    ("placement_check.py", "evaluate_placement", None, "reasons"),
     ("evidence.py", "_recovered_report", None, "recovered"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
     ("cli.py", "_blocked_before_start", None, "reason"),
@@ -292,6 +293,7 @@ NON_LITERAL_STATUSES = {
     ("load_test.py:result", "status"): "the aggregate, passed to CheckResult with reasons",
     ("_evaluate_consistency", "probability_status"): "the logprob comparison returns this verdict with its reason",
     ("_workload_limits", "verdict"): "the workload's verdict and reason are unpacked together",
+    ("evaluate_placement", "status"): "the ladder's local, passed to CheckResult with reasons",
     ("evaluate_workload", "prefix"): "the prefix verdict and reason are unpacked together",
     ("gateway_policy.py:result", "summary['status']"):
         "summarize's verdict; summarize fills why beside each outcome sentence (policy label gate)",
@@ -1287,6 +1289,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "gpu_telemetry_malformed", "gpu_no_successful_scrape", "gpu_clock_rows_only", "gpu_measurements_absent",
         "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
+        "placement_mismatch", "placement_unverified",
         # Bounded workloads.
         "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
         "prefix_reuse_not_observed", "insufficient_cache_reuse", "context_length_rejected", "workload_limits_violated",
@@ -1323,7 +1326,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                                               "tokenizer_unavailable"]}
     assert snapshot["run_stopped"] == [["blocked", "inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
-        "request_budget", "user"]}]
+        "request_budget", "shutdown", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
     assert snapshot["backend_unverified"][0] == ["inconclusive"]
     assert snapshot["backend_unverified"][3]["backend_cause"] == [
@@ -1434,7 +1437,13 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
                                             "prefix", "sessions", "consistency", "tools", "multi_user", "load",
-                                            "gateway_access", "gateway_policy", "gateway_attribution"})
+                                            "gateway_access", "gateway_policy", "gateway_attribution",
+                                            "placement"})
+    assert snapshot["placement_mismatch"] == [["fail"], {"expected": "str", "observed": "str"}, {}, {
+        "expected": ["cpu", "gpu", "partial"], "observed": ["cpu", "gpu", "mixed"]}]
+    assert snapshot["placement_unverified"] == [["inconclusive"], {"expected": "str", "cause": "str"}, {}, {
+        "expected": ["cpu", "gpu", "partial"],
+        "cause": ["identity_mismatch", "not_observed", "replicas_unresolved", "split_not_conclusive"]}]
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
     assert snapshot["calibration_failed"] == [["fail"], {}, {}, {}]
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
@@ -1881,7 +1890,7 @@ def test_baseline_load_acceptance_unverified_reason():
     check = baseline_check(compare_baseline(current, previous))
     assert_reasons(check, "baseline_load_acceptance_unverified",
                    sentence="1 not established in current. Preservation of previously accepted load is unverified.",
-                   not_established_in_current=1, not_tested_in_current=0, work_changed=0)
+                   not_established_in_current=1, not_tested_in_current=0, work_changed=0, unmatched_levels=0)
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -2536,6 +2545,11 @@ STOP_CAUSE_READS = {
     ("request_engine.py", "stop_reason", "run.stop_cause is not None"): "guards the run_stopping event",
     ("request_engine.py", "stop_reason", "run.stop_cause.kind not in states.STOP_SOFT_KINDS"):
         "only hard stops stop dispatch and emit run_stopping here",
+    ("request_engine.py", "request", "run.stop_cause is not None"): "guards the record's lookups of the run stop",
+    ("request_engine.py", "request", "run.stop_cause.kind"):
+        "a cut request records the run stop that cut it; this target's own endpoint abort is the next branch",
+    ("request_engine.py", "request", "run.stop_cause.kind == states.STOP_KIND_CANCELLED"):
+        "counts the sent requests a forced cancellation cut after the suite absorbed it",
     ("request_engine.py", "stop_reason", "stopping_fields(run.stop_cause)"): "run_stopping emits the run's stop",
     ("check_finalization.py", "apply_interruptions", "run.stop_cause.kind == states.STOP_KIND_MEMORY"):
         "a memory-interrupted check avoids duplicating the memory reason when the run stop already labels it",

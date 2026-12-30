@@ -364,11 +364,118 @@ def test_saved_run_detail_omits_invalid_correct_count_from_failed_headline(tmp_p
     assert response.json()["report"]["finding"]["headline"].endswith("failed")
 
 
+@pytest.mark.parametrize("drafts", [None, 0, 5])
+def test_matched_work_does_not_verify_speculation(tmp_path, capsys, drafts):
+    from tests.test_spec_decode_telemetry import body, snapshot
+
+    a, path_a = _saved_load(tmp_path, "a", 0)
+    b, path_b = _saved_load(tmp_path, "b", 1)
+    browser = _browser(tmp_path)
+    control, = _experiment(browser, _pair("a", "b")).json()["pairs"]
+    assert not any("speculation" in warning for warning in control["warnings"])
+
+    a.observations["targets"] = {"local": {"deployment": {
+        "intended_change": ["extension.requested_speculative_config", "serving.launch_arguments"],
+    }}}
+    path_a.write_text(a.model_dump_json())
+    if drafts is not None:
+        b.observations["targets"] = {"local": {"serving_telemetry": {"snapshots": [
+            snapshot(body(0, 0, 0), 0), snapshot(body(drafts, 3 * drafts, drafts), 1),
+        ]}}}
+        path_b.write_text(b.model_dump_json())
+    pair, = _experiment(browser, _pair("a", "b")).json()["pairs"]
+    assert pair["status"] == control["status"] == "matched"
+    assert pair["deltas"] == control["deltas"]
+    warning, = [line for line in pair["warnings"] if "Matching workloads" in line]
+    assert "speculation ran" in warning and "missing or zero" in warning.lower()
+    unavailable = "A and B" if drafts is None else "A"
+    assert f"Speculation counter and gauge values are unavailable for {unavailable}." in warning
+    assert main(["experiment", "--target", "local", "--point", "point",
+                 "--pair", "AB", str(path_a), str(path_b)]) == 0
+    assert warning in " ".join(capsys.readouterr().out.split())
+
+
+def test_one_token_reply_withholds_pace_delta_for_matched_pair(tmp_path):
+    paced = {"stream": True, "answer_reads": 2, "last_output_ms": 10,
+             "first_read_output_tokens": 1, "last_read_output_tokens": 10}
+    short = dict(paced, answer_reads=1, completion_tokens=1, output_tokens=1,
+                 last_output_ms=2, last_read_output_tokens=1)
+    for minute, name in enumerate("ab"):
+        _saved_load(tmp_path, name, minute, work=[paced, short])
+    pair, = _experiment(_browser(tmp_path), _pair("a", "b")).json()["pairs"]
+    assert pair["status"] == "matched"
+    assert pair["b"]["observation"]["generation"]["count"] == 1
+    assert pair["deltas"]["generation_p50_tokens_per_second"] is None
+    assert pair["deltas"]["completion_p50_ms"] == 0
+
+
+def test_partial_speculation_coverage_cannot_replace_missing_scores(tmp_path, capsys):
+    from tests.test_spec_decode_telemetry import body, snapshot
+
+    _, a = _saved_load(tmp_path, "a", 0)
+    report, b = _saved_load(tmp_path, "b", 1, work=[{"score": None, "first_output_ms": None}, {"score": None}])
+    report.observations["targets"] = {"local": {"serving_telemetry": {"snapshots": [
+        snapshot(body(10, 30, 20), 0), snapshot(body(20, 60, 47), 1), snapshot("", 2),
+    ]}}}
+    b.write_text(report.model_dump_json())
+
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200, response.text
+    pair, = response.json()["pairs"]
+    assert pair["status"] == "matched"
+    assert pair["deltas"]["completion_p95_ms"] == 0
+    assert pair["deltas"]["first_answer_p95_ms"] is None
+    assert pair["deltas"]["correct_fraction"] is pair["deltas"]["correct_work_per_second"] is None
+    telemetry = pair["b"]["serving_telemetry"]
+    assert telemetry["metrics"]["spec_decode_acceptance_ratio"]["value"] == pytest.approx(27 / 30)
+    note = telemetry["attribution"]
+    assert "1/2 telemetry intervals" in note and "partial coverage" in note
+    assert "other traffic" in note and "neither request attribution nor speedup" in note
+
+    args = ["experiment", "--target", "local", "--point", "point", "--pair", "AB", str(a), str(b)]
+    assert main([*args, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    exported = result["pairs"][0]
+    assert exported["b"]["serving_telemetry"]["attribution"] == note
+    assert exported["deltas"] == pair["deltas"]
+    assert main(args) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert note in text and result["interpretation"] in text
+    assert "first answer 1/2, completion 2/2" in text
+
+
+@pytest.mark.parametrize("invalid", [
+    {"observed_intervals": True}, {"excluded_intervals": 1}, {"partial_coverage": "PRIVATE_VALUE"},
+])
+def test_inconsistent_counter_coverage_stays_unknown_without_losing_zero(tmp_path, invalid):
+    from tests.test_spec_decode_telemetry import body, derive, snapshot
+
+    _saved_load(tmp_path, "a", 0)
+    report, b = _saved_load(tmp_path, "b", 1)
+    rows = derive(snapshot(body(10, 30, 20), 0), snapshot(body(10, 30, 20), 1))
+    rows["spec_decode_drafts"]["details"].update(invalid)
+    report.observations["targets"] = {"local": {"serving_telemetry": {"derived": rows}}}
+    b.write_text(report.model_dump_json())
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    pair, = response.json()["pairs"]
+    assert pair["status"] == "matched"
+    telemetry = pair["b"]["serving_telemetry"]
+    assert telemetry["metrics"]["spec_decode_drafts"]["value"] == 0
+    assert telemetry["metrics"]["spec_decode_acceptance_ratio"]["value"] is None
+    assert "counter coverage is unknown" in telemetry["attribution"]
+    assert "PRIVATE_VALUE" not in response.text
+
+
 @pytest.mark.parametrize("multi", [False, True])
 def test_sglang_scheduler_gauges_preserve_rank_values_without_private_labels(tmp_path, multi):
     from tests.test_sglang_spec_decode import LENGTH, RATE, derived, scrape
 
-    _saved_load(tmp_path, "a", 0)
+    control, a = _saved_load(tmp_path, "a", 0)
+    stale = scrape(elapsed=2)
+    for sample in stale["samples"]:
+        sample["stale"] = True
+    control.observations["targets"] = {"local": {"serving_telemetry": {"snapshots": [scrape(), stale]}}}
+    a.write_text(control.model_dump_json())
     report, b = _saved_load(tmp_path, "b", 1)
     snapshot = scrape()
     if multi:
@@ -384,8 +491,12 @@ def test_sglang_scheduler_gauges_preserve_rank_values_without_private_labels(tmp
     pair, = response.json()["pairs"]
     assert pair["status"] == "matched", pair["reasons"]
     assert pair["deltas"]["correct_work_per_second"] == 0
+    assert pair["a"]["serving_telemetry"]["metrics"][RATE]["value"] is None
     telemetry = pair["b"]["serving_telemetry"]
     assert telemetry["scope"] == "server-wide"
+    assert "latest SGLang scheduler gauges" in telemetry["attribution"]
+    assert "earlier interval" in telemetry["attribution"]
+    assert "counter" not in telemetry["attribution"]
     values = telemetry["metrics"]
     if multi:
         assert values[RATE]["value"] == [

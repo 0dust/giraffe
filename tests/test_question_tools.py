@@ -651,7 +651,7 @@ def test_live_rows_the_journal_and_compact_rows_keep_the_tool_call_mark(monkeypa
         run_virtual(monkeypatch, run_suite(config, progress=progress.append))
     rows = [event["request"] for event in progress if event["event"] == "request_completed"
             and event["scenario"] == "pack_control"]
-    assert rows and all(row["tool_call_reply"] is True and "tool_calls" not in row for row in rows)
+    assert rows and all(row["tool_call_reply"] is row["tool_calls_stripped"] is True and "tool_calls" not in row for row in rows)
     assert "tool_call_reply" in COMPACT_REQUEST_FIELDS
 
 
@@ -678,7 +678,7 @@ async def test_recovered_journal_rows_keep_the_tool_call_mark(tmp_path):
     (directory / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
     async with browser(tmp_path) as client:
         row, = (await client.get("/api/runs/live-tool")).json()["live_requests"]
-    assert row["tool_call_reply"] is True and "tool_calls" not in row
+    assert row["tool_call_reply"] is row["tool_calls_stripped"] is True and "tool_calls" not in row
 
 
 @pytest.mark.realtime(reason="uses the real Web app lifecycle")
@@ -822,9 +822,9 @@ def test_captured_messages_load_and_are_sent_without_meaningless_fields(monkeypa
     ([user(name="  ")], "message name must be printable text"),
     ([user(name="a\nb")], "message name must be printable text"),
     ([user(content=[TEXT, TEXT])], "servers join content parts differently; combine them into one text"),
-    ([user(content=[{"type": "image_url", "image_url": {"url": "x"}}])], "content parts must be text"),
-    ([user(content=[TEXT, {"type": "image_url", "image_url": {"url": "x"}}])], "content parts must be text"),
-    ([user(content=[])], "content parts must be text"),
+    ([user(content=[{"type": "input_audio", "input_audio": {}}])], "content parts must be text or image_url"),
+    ([user(content=[TEXT, {"type": "input_audio", "input_audio": {}}])], "content parts must be text or image_url"),
+    ([user(content=[])], "content parts must be text or image_url"),
     ([user(content=[{**TEXT, "cache_control": {"type": "ephemeral"}}])], "a text content part must be exactly"),
     ([user(content=[{"type": "text", "text": None}])], "a text content part must be exactly"),
     ([user(content=[{"type": "text", "text": " "}])], "message content must contain text"),

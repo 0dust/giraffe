@@ -86,6 +86,12 @@ follow-up uses `followup_failed` with the simulated user ID. Measurement-only
 runs use `missing_acceptance_limit`. Missing acceptance evidence uses
 `multi_user_evidence_incomplete`.
 
+Expected placement (`placement`, present only when a target sets
+`deployment.expected_placement`) uses `placement_mismatch` with `expected` and `observed`
+when the runtime reports another placement. It uses `placement_unverified` with `expected`
+and a `cause` when no verdict is possible: `not_observed`, `replicas_unresolved`,
+`identity_mismatch` or `split_not_conclusive`.
+
 Load reports the reason for the leading cause of its verdict first, then the
 remaining causes shown under Details. Reasons with identical codes and parameters
 appear once. A blocked condition can lead with `context_exceeded` and the known
@@ -130,10 +136,10 @@ of regression `status` or absolute acceptance.
 
 A target is `not_comparable` if any `reason_details[].code` maps to that verdict;
 otherwise it is `unknown` if any code maps to unknown, and `comparable` with no
-reasons. A target with a Load acceptance point whose `acceptance_change` is
-`work_changed` is also `not_comparable` (or `unknown` when that point's reason is
-missing dispatched request metadata), even though such points add no
-`reasons` entry; read `load_test.points[]` for the affected levels.
+reasons. A Load acceptance point whose `acceptance_change` is `work_changed` also
+bounds the target verdict, even though such points add no `reasons` entry. Its own
+`load_test.points[].comparability` is `not_comparable` when both runs record different
+work and `unknown` when request evidence is missing.
 Most codes ending in `_differs` require evidence recorded on both sides. When one
 run lacks or has invalid evidence, the matching `_unknown`, `_missing` or
 `_incomplete` code names that run in `side` based on the saved manifests before
@@ -145,11 +151,18 @@ When several items (turns, users, requests, recovery phases) are compared, a
 difference confirmed on both runs for any item wins over missing evidence on
 another: the code is `_differs`. Only with no confirmed difference does missing
 evidence give the `_unknown` or `_incomplete` code.
-Limitation: some delivery, fairness and load-point comparisons inherited from the
-comparison logic do not yet separate missing per-request evidence (request hash,
-recorded stream flags, output tokens) from changed work; there the verdict is
-`not_comparable`, matching the existing "differs" reason text. Tracked in
-[issue #244](https://github.com/0dust/giraffe/issues/244).
+Missing per-request evidence, such as a request hash, stream flags or token counts,
+never counts as changed work. Some `reasons` text covers both cases ("differs or lacks
+evidence"); the code tells them apart.
+Noisy-neighbor exposure is compared per logical short request (the same prompt and
+settings). If any repeat of that work lacks evidence in either run, a changed exposure
+there is `user_delivery_incomplete`. Work with complete evidence in both runs can still
+confirm a difference, for example when it was exposed in only one of them. Changed
+proportions between requests stay incomplete while any request lacks evidence. A run left
+with no matched short request that overlapped heavy work is always incomplete, because a
+run that stopped early or lost its control requests looks the same. A baseline
+saved before runs recorded these gaps (`unresolved_probe_request_ids`) cannot confirm a
+difference.
 The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
@@ -161,8 +174,8 @@ not participate. `comparable` can coexist with an `inconclusive` comparison
 `side: "baseline"`; setting and field names use `key`.
 Unrecorded reasons retain the `comparison_unavailable` fallback and log a warning
 in production; strict test mode raises, so new reason paths must declare a code.
-`giraffe describe` exposes `baseline_comparability`, `baseline_reason_codes`, and
-`load_acceptance_changes` in its `states` block.
+`giraffe describe` exposes `baseline_comparability`, `baseline_reason_codes`,
+`load_acceptance_changes` and `load_level_comparisons` in its `states` block.
 
 | Code | Verdict | Meaning |
 | --- | --- | --- |
@@ -202,12 +215,12 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
 | `gateway_access_transport_differs` | `not_comparable` | Gateway access transport settings differ. |
 | `gateway_access_workload_version_differs` | `not_comparable` | Gateway access workload versions differ. |
-| `user_delivery_differs` | `not_comparable` | Per-user work differs or cannot be matched. |
+| `user_delivery_differs` | `not_comparable` | Per-user work differs. |
 | `user_delivery_zero_baseline` | `unknown` | Zero baseline delivery prevents relative comparison. |
 | `user_slots_differs` | `not_comparable` | Changed available slots constrained scheduled offers. |
 | `load_work_excluded` | `not_comparable` | Load work cannot be compared. |
 | `scale_down_unsupported` | `not_comparable` | Separate scale-down events cannot be compared. |
-| `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs or lacks evidence. |
+| `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs. |
 
 ### Load acceptance changes
 
@@ -219,7 +232,7 @@ These preserve the existing acceptance comparison independently of comparability
 | `not_established` | Acceptance is not established. |
 | `not_tested_in_current` | Level was not tested in the current run. |
 | `not_tested_in_baseline` | Level was not tested in the baseline. |
-| `work_changed` | Work changed; acceptance change is not attributable. |
+| `work_changed` | Work changed or cannot be matched; acceptance change is not attributable. `comparability` tells which. |
 | `unchanged_accepted` | Tested load remains accepted. |
 | `unchanged_not_accepted` | Tested load remains not accepted. |
 | `lost` | Previously accepted tested load now fails. |
@@ -227,6 +240,25 @@ These preserve the existing acceptance comparison independently of comparability
 | `accepted_baseline_not_established` | Accepted now; baseline acceptance was not established. |
 | `not_established_in_current` | Preservation is unverified in the current run. |
 | `not_established_in_baseline` | Baseline acceptance was not established. |
+
+`baseline.targets[].load_test.points[].comparison` says whether the comparison
+verdict covers the level. When the two runs' requests do not match, `unmatched`
+gives the reason. An unmatched level that the baseline sent requests at makes the
+comparison inconclusive unless a regression was found. `comparability`
+reflects only `work_changed` levels, so read `comparison` for a level that one run
+did not send or whose request mix shifted.
+
+| Value | Meaning |
+| --- | --- |
+| `compared` | Requests match, and acceptance or at least one metric was compared. |
+| `partial` | Requests do not match, but at least one metric was still compared. |
+| `acceptance_only` | Only one run sent requests, but whether each run accepted the level was still compared. |
+| `excluded` | Requests do not match, and nothing was compared. |
+| `insufficient` | Requests match, but there is too little evidence to conclude. |
+
+`comparison_summary.load_levels` holds the same coverage as sentences. The CLI,
+run page, HTML export and JUnit show them unchanged. `giraffe compare --output-format
+json` returns them as `comparison.load_levels`.
 
 ## Gateway policy qualification
 
@@ -434,7 +466,7 @@ axis and does not change the outcome.
 | --- | --- | --- | --- |
 | 1 | `not_dispatched` | Preparation failed before the request could be sent; explicitly marked `not_dispatched: true`. Missing dispatch timing alone does not establish this. | Excluded |
 | 2 | `intentional_stop` | `intentional` is true: a designed client cancel, deadline, chunk limit, or timeout override stopped the request. | Excluded |
-| 3 | `cancelled` | Status is `cancelled` without an intentional stop; `termination_reason` describes the run, user, memory, or external stop. | Excluded |
+| 3 | `cancelled` | Status is `cancelled` without an intentional stop; `termination_reason` describes the run, user (`user_stop`), shutdown (`server_shutdown`), memory, or external stop. | Excluded |
 | 4 | `timeout` | Status is `timeout` without an intentional stop. | Error |
 | 5 | `budget_exhausted` | The reasoning-budget predicate identifies exhaustion without a useful answer, including matching `failed` records. | Excluded |
 | 6 | `failed` | Status is `failed` and no earlier outcome matched, including connection errors. | Error |
@@ -573,6 +605,7 @@ Retry attempts belong to the run, not to a journal version: appending to or repl
 | Value | Meaning | Terminal? |
 | --- | --- | --- |
 | `cancelled by user` | Explicit user stop. | Yes |
+| `server shut down` | The local server shut down, or the CLI received SIGTERM, before the run finished. | Yes |
 | `run cancelled` | Stopped by a timeout or forced task cancellation rather than an explicit user stop. | Yes |
 | `maximum run duration reached` | Run duration limit reached. | Yes |
 | `maximum request budget reached` | Request budget reached. | Yes |
@@ -590,6 +623,7 @@ Compare the fixed strings exactly; treat any other non-empty value as a stop.
 | Kind | Fixed text or free text | Soft? |
 | --- | --- | --- |
 | `user` | `cancelled by user` | No |
+| `shutdown` | `server shut down` | No |
 | `cancelled` | `run cancelled` | No |
 | `duration` | `maximum run duration reached` | No |
 | `request_budget` | `maximum request budget reached` | Yes |
@@ -599,13 +633,13 @@ Compare the fixed strings exactly; treat any other non-empty value as a stop.
 | `memory` | free text | No |
 
 The first non-soft cause wins; a request budget is soft and can be replaced by a non-soft cause, while a soft cause never replaces an existing cause.
-Polling checks user stop, duration, all endpoints unresponsive, error threshold, then rate limit threshold in that order; memory sampling resolves those pending stops before latching memory, and outer cancellation latches user stop if requested or cancellation otherwise.
+Polling checks a requested stop (user or shutdown, whichever came first), duration, all endpoints unresponsive, error threshold, then rate limit threshold in that order; memory sampling resolves those pending stops before latching memory, and outer cancellation latches the requested stop if there is one or cancellation otherwise.
 
-After inference finishes, a user stop latches only when no cause exists: it never replaces a request budget. User-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration checks continue to use the inference deadline during judging.
+After inference finishes, a user stop or a shutdown latches only when no cause exists: it never replaces a request budget. Requested-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration, unresponsive-endpoint, error-threshold and rate-limit checks apply only until inference finishes, so a memory stop during judging latches `memory` even after the inference deadline.
 For example, with `max_requests=1`, cancelling during judging leaves `observations.stop_cause.kind` as `request_budget` and sets `observations.judging.stop_reason` to `cancelled`. With no earlier cause, a judging-only user stop latches `user`.
 See [Judging stop and vote error reasons](#judging-stop-and-vote-error-reasons) for the separate judging outcome.
 
-`report.json` `observations.stop_cause` is the raw latched cause as `{"kind", "text", "scope"}`, or null when no cause was latched. It records the cause across inference and judging. A user cause can have `scope: "gateway"`; other causes have null scope.
+`report.json` `observations.stop_cause` is the raw latched cause as `{"kind", "text", "scope"}`, or null when no cause was latched. It records the cause across inference and judging. A user or shutdown cause can have `scope: "gateway"`; other causes have null scope.
 `abort_reason` is the verdict-relevant stop text: it may be null for a budget-only or optional memory stop. On `run_stopping`, it is raw cause text; on `run_finished`, it is verdict text. A recovered report's `abort_reason` is free text describing the interruption and recorded request count, not a fixed stop reason; read its `observations.stop_cause.kind` for the cause.
 
 Every `run_stopping` and `run_finished` event includes both `abort_reason` and `stop_kind`, including explicit nulls. A web cancel acknowledgment carries the already-announced cause or null; it does not predict what the worker will latch. During inference, the runner's own `run_stopping` follows. The last `run_finished.stop_kind` is authoritative. If cancellation arrives during evidence-journal close, the runner has already emitted its final event; the later web terminal event carries the phase-correct latched cause and updated `abort_reason`, superseding that earlier event.
@@ -769,6 +803,9 @@ The Prompt processing speed check records the state in
 supporting reuse counts. The condition's `excluded` counts explain gaps in
 measured rates.
 
+On vLLM, `metrics.prefill.lengths[].server_wide.state` uses the same two values
+for the server-wide rate, and `server_wide.reason` explains why it is unavailable.
+
 | Value | Meaning |
 | --- | --- |
 | `no_engine_timing` | The request lacks request-linked engine timing. |
@@ -825,14 +862,14 @@ An explicit verdict takes precedence over stop-reason classification.
 
 | Value | Meaning |
 | --- | --- |
-| `run stopped` | The run stop signal or explicit cancellation ended the condition. |
+| `run stopped` | A user stop, a shutdown or a cancellation ended the condition. |
 | `time limit reached` | The run deadline ended the condition. |
 | `request budget reached` | No request budget remained. |
 | `check stopped early` | Another stop cause, including memory limits or an unresponsive endpoint, ended the condition. |
 
 Where you see it: condition rows and condition API/event `reason`.
 
-Aggregation compares these fixed values exactly. For reason text emitted by source-hashed workloads, it also retains the case-insensitive markers `run stopped`, `time limit`, `request budget`, `cancelled`, and `aborted`. A stopped condition aggregates to `stopped` if any request started, or `skipped` otherwise, unless an explicit verdict or request failure takes precedence.
+Aggregation compares these fixed values exactly. For reason text emitted by source-hashed workloads, it also retains the case-insensitive markers `run stopped`, `time limit`, `request budget`, `cancelled`, `shut down`, and `aborted`. A stopped condition aggregates to `stopped` if any request started, or `skipped` otherwise, unless an explicit verdict or request failure takes precedence.
 
 ## Tokenizer source and calibration
 
@@ -947,7 +984,7 @@ POST `/api/runs/{id}/cancel` includes `result`:
 | --- | --- |
 | `stopping` | This call requested a stop. |
 | `already_stopping` | The active run was already stopping. |
-| `already_finished` | The run is terminal. |
+| `already_finished` | The outcome is already decided. With `terminal: false`, the report is still being saved and the cancel changed nothing: wait for `terminal: true`. |
 | `not_owned` | The run is in progress but this server does not own it. |
 
 ## Server admission

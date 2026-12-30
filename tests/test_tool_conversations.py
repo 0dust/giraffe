@@ -31,7 +31,7 @@ def config(endpoint, conversations=None, **updates):
     return RunConfig.model_validate({'targets': [{'name': 'test', 'url': endpoint.url, 'model': 'fake'}],
         'checks': ['tools'], 'tool_checks': {'conversations': conversations or [fixture()]},
         'max_requests': 16, 'max_duration_seconds': 10, 'request_timeout_seconds': 2,
-        'max_output_tokens': 128, 'context_limit': 8192, 'retention': 'all', **updates})
+        'max_output_tokens': 128, 'context_limit': 8192, 'retention': 'all', 'samples': 1, **updates})
 
 
 def timeout_tool_followups(monkeypatch):
@@ -342,8 +342,10 @@ async def test_stop_after_errors_leaves_unstarted_sessions_inconclusive(monkeypa
     assert records[0].status == 'completed' and records[0].score is True
     assert records[1].status == 'timeout' and records[1].termination_reason == 'read_timeout'
     assert [payload['stream'] for payload in timed_out] == [False]
-    outcomes = next(c for c in report.checks if c.id == 'tools').metrics['conversations']
-    assert [o['reason'] for o in outcomes] == ['timeout', 'budget_exhausted']
+    metrics = next(c for c in report.checks if c.id == 'tools').metrics
+    assert [o['reason'] for o in metrics['conversations']] == ['timeout']
+    assert [(row['mode'], row['unverified'], row['unfinished'], row['status']) for row in metrics['attempts']] == [
+        ('complete', 1, 0, 'inconclusive'), ('stream', 0, 1, 'inconclusive')]
     assert report.overall == 'inconclusive'
 
 
@@ -594,7 +596,7 @@ def test_passing_automatic_case_cannot_hide_forced_diagnostic_blocked_by_quota(m
         transport=httpx.MockTransport(handler), **kwargs))
     config = RunConfig(targets=[{"name": "service", "url": "http://example.test", "model": "test"}],
                        checks=["tools"], stream=False, tool_calling=True,
-                       forced_tool_diagnostic=True, max_requests=1, retention="all")
+                       forced_tool_diagnostic=True, samples=1, max_requests=1, retention="all")
     report = run_virtual(monkeypatch, run_suite(config))
     check, = [result for result in report.checks if result.id == "tools"]
     record, = [record for record in report.requests if "tools" in record.check_ids]

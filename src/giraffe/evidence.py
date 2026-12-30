@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from . import reason_codes as rc, states
 from .caps import MAX_SANITIZE_ITEMS
 from .models import (CURRENT_SCHEMA, MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport,
-                     known_request_counts)
+                     known_request_counts, planned_results)
 from .run_files import open_regular
 from .storage import NotRegularFileError, evidence_lock, fsync_directory, open_run_file
 from .timeout_warning import format_timeout_warning
@@ -487,11 +487,12 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
     # Recovery replaces each check's sentence, so it replaces its reasons too.
     recovered = rc.reason("giraffe_stopped_before_finish", requests_recorded=len(records))
     for target in config.get("targets", []):
-        for check_id in config.get("checks", []):
+        expected_placement = (target.get("deployment") or {}).get("expected_placement")
+        for check_id, title in planned_results(config.get("checks", []), expected_placement).items():
             if check_id == "scale_down" and target["name"] != (config.get("scale_down") or {}).get("target"):
                 continue
             checks.setdefault((target["name"], check_id), CheckResult(id=check_id, target=target["name"],
-                title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary="", reasons=[recovered]))
+                title=title, status="inconclusive", summary="", reasons=[recovered]))
     for record in records.values():
         for check_id in record.check_ids:
             checks.setdefault((record.target, check_id), CheckResult(id=check_id, target=record.target,

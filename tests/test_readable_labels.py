@@ -33,7 +33,7 @@ def builder_scenarios():
         "shape": get_args(get_args(Consistency.model_fields["shapes"].annotation)[0]),
         "kind": ["long_input", "long_output"], "phase": ["before_output", "active_stream"],
         "fixture.fixture_id": ["lookup", "weather_result"], "prefix": ["tools", "tools_lookup"],
-        "choice_mode": [*get_args(ToolChoiceRule.model_fields["mode"].annotation), "forced"],
+        "choice": [*get_args(ToolChoiceRule.model_fields["mode"].annotation), "forced"],
         "turn": [0, 1, 2], "prompt_index": [0, 2], "index": [0, 1], "stage_index": [0, 1],
     }
     scenarios = set(_SCENARIOS)
@@ -46,14 +46,14 @@ def builder_scenarios():
         scenarios.update(f"load_stress_{kind}_c{level}" for kind in ("input", "output"))
     scenarios.update(f"load_calibration_{size}_{variant}" for size in ("short", "medium", "long") for variant in ("short_answer", "long_output"))
     sources = Path(__file__).parents[1] / "src/giraffe"
-    for name in ("runner", "workloads", "logprob_workload", "traffic", "tool_conversations"):
+    for name in ("runner", "workloads", "logprob_workload", "traffic", "tool_conversations", "tool_checks"):
         tree = ast.parse((sources / f"{name}.py").read_text())
         for node in ast.walk(tree):
             if not isinstance(node, ast.JoinedStr):
                 continue
             template = "".join(part.value if isinstance(part, ast.Constant) else "{" + ast.unparse(part.value) + "}" for part in node.values)
             if not (template.startswith(("bucket_c", "mixed_", "session_", "stress_", "consistency_c", "traffic_stage_", "tools_"))
-                    or template in {"{prefix}_{choice_mode}_{mode}", "{check_id}_c{effective.concurrency}"}):
+                    or template in {"{prefix}_{choice}_{mode}", "{check_id}_c{effective.concurrency}"}):
                 continue
             if template.startswith("tools_") and "{mode}" not in template:
                 continue  # The intermediate fixture prefix is not a scenario.

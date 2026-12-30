@@ -23,9 +23,10 @@ from .display_format import display_width, elapsed, number, pad
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .server_errors import server_error_text
-from .summary_model import PerformanceBlock, RunSummary, build_run_summary, detail_lines
+from .summary_model import PerformanceBlock, RunSummary, TaskResult, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           Hint, check_status_label, key_result_items, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
+                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
+                           Hint, check_status_label, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
 
@@ -228,6 +229,8 @@ def _checks_block(term: Terminal, summary: RunSummary, target: str, *, verbose: 
             lines.append(f"  {glyph} {term.check_name(pad(check.name, name_width))}   " + body[0][column:])
             lines.extend(body[1:])
         indent = "    " if column > term.width // 2 else " " * column
+        if check.overlap:
+            lines.extend(wrap(check.overlap, term.width, indent))
         if check.detail and verbose:
             for item, text in detail_lines(check.detail):  # one fact per line; list items hang under their lead
                 lines.extend(wrap(text, term.width, indent + "  • ", hanging=indent + "    ") if item
@@ -266,8 +269,10 @@ def _performance_block(term: Terminal, summary: RunSummary, block: PerformanceBl
 def _telemetry_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
     if target not in summary.telemetry:
         return []
-    return section(term, telemetry_title(summary, target),
-                   wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  "))
+    lines = wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  ")
+    if text := summary.speculation.get(target):
+        lines += wrap(text, term.width, "  ")
+    return section(term, telemetry_title(summary, target), lines)
 
 
 def _placement_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
@@ -291,13 +296,11 @@ def _depth_lines(term: Terminal, title: str, lines) -> list[str]:
 def _load_workloads_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
     if target not in summary.load_workloads:
         return []
-    workloads = summary.load_workloads[target]
-    # A key result wraps between its parts, never inside one, so a value stays with its unit and its name.
-    parts = iter([key_result_items(line) for workload in workloads for line in workload["key_results"]])
     body = []
-    for depth, text in load_workload_lines(workloads):
+    # A line wraps between its units, never inside one, so a value stays with its unit and its name.
+    for depth, text, units in load_workload_lines(summary.load_workloads[target]):
         indent = _depth_indent(depth)
-        body.extend(wrap(text, term.width, indent, indent + "  ", keep=next(parts) if depth else ()))
+        body.extend(wrap(text, term.width, indent, indent + "  ", keep=units))
     return section(term, load_workloads_title(summary, target), body)
 
 
@@ -330,6 +333,12 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
     blocks = [_headline_block(term, summary, verbose=verbose)]
     for name in summary.targets:
         blocks += [_checks_block(term, summary, name, verbose=verbose), _load_workloads_block(term, summary, name)]
+    if summary.task_results:
+        quote = repr if term.unicode else ascii
+        rows = [(f"{quote(task.target)} · {quote(task.task_id)}", task_result_label(task))
+                for task in summary.task_results]
+        note = TASK_RESULTS_NOTE + " Use --summary-md PATH to save a combined report."
+        blocks.append(section(term, TASK_RESULTS_TITLE, [*aligned_rows(term, rows), *wrap(note, term.width, "  ")]))
     blocks += [_optional_block(term, summary, name) for name in summary.targets]
     blocks += [_performance_block(term, summary, block, verbose=verbose) for block in summary.performance]
     blocks += [_extra_block(term, summary, extra) for extra in summary.sections]
@@ -350,7 +359,8 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
 
 
 def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None, *, directory: Path | None = None,
-                      verbose: bool = False, quiet: bool = False, stream: TextIO | None = None) -> None:
+                      verbose: bool = False, quiet: bool = False, stream: TextIO | None = None,
+                      task_results: tuple[TaskResult, ...] = ()) -> None:
     """Print the summary; its first line is always the verdict line scripts read.
 
     ``json_path`` is the report file actually written or read and ``html_path`` the HTML actually written;
@@ -367,7 +377,7 @@ def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None
         lines = [f"{report.overall.upper()}  {passed} checks passed{sent} · report: {html_path or json_path}",
                  *request_count_lines(report, grouped=False)]
     else:
-        summary = build_run_summary(report, json_path=json_path, html_path=html_path,
+        summary = build_run_summary(report, json_path=json_path, html_path=html_path, task_results=task_results,
                                     directory=Path(json_path).parent if directory is None else directory)
         lines = summary_lines(summary, term, verbose=verbose)
     print(term.render(lines), file=stream)

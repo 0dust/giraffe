@@ -195,6 +195,7 @@ def test_describe():
         "baseline_comparability": list(states.BASELINE_COMPARABILITY),
         "baseline_reason_codes": dict(states.BASELINE_REASON_CODES),
         "load_acceptance_changes": list(states.LOAD_ACCEPTANCE_CHANGES),
+        "load_level_comparisons": ["compared", "partial", "acceptance_only", "excluded", "insufficient"],
         "server_activities": list(states.SERVER_ACTIVITIES),
         "admission": {operation: list(blockers) for operation, blockers in states.ADMISSION_BLOCKERS.items()},
         "run_in_progress_states": sorted(states.RUN_IN_PROGRESS_STATES),
@@ -228,7 +229,7 @@ def test_describe():
         "scale_down_transitions": {phase: sorted(successors) for phase, successors in states.SCALE_DOWN_TRANSITIONS.items()},
     }
     assert states.EXIT_CODE_BLOCKED == states.EXIT_CODES["blocked"] == 3
-    assert states.STOP_REASONS == (states.STOP_CANCELLED_BY_USER, states.STOP_RUN_CANCELLED,
+    assert states.STOP_REASONS == (states.STOP_CANCELLED_BY_USER, states.STOP_SHUTDOWN, states.STOP_RUN_CANCELLED,
         states.STOP_MAX_DURATION, states.STOP_REQUEST_BUDGET, states.STOP_ERROR_THRESHOLD, states.STOP_RATE_LIMIT)
     assert capabilities()["states"] == description
 
@@ -435,8 +436,8 @@ def test_baseline_vocabulary_and_documentation():
     section = (ROOT / "docs" / "states.md").read_text().split("## Baseline comparability\n", 1)[1].split("\n## ", 1)[0]
     for code, verdict in states.BASELINE_REASON_CODES.items():
         assert f"| `{code}` | `{verdict}` |" in section
-    for change in states.LOAD_ACCEPTANCE_CHANGES:
-        assert f"| `{change}` |" in section
+    for value in states.LOAD_ACCEPTANCE_CHANGES + states.LOAD_LEVEL_COMPARISONS:
+        assert f"| `{value}` |" in section
 
 
 def test_reporting_reason_codes_are_declared():

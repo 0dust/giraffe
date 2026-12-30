@@ -25,6 +25,7 @@ REDACTED_MODEL_WARNING = "The launch model operand is redacted; its equivalence 
 REDACTED_POSITIONAL_WARNING = "Additional launch arguments are redacted; their equivalence is unverified."
 TENSOR_PARALLEL_FLAG = "--tensor-parallel-size"
 _TENSOR_PARALLEL_ALIAS = "-tp"
+_SPECULATIVE_ALIAS = re.compile(r"^-sc(?=[.=]|$)")
 _OPTION_NAME = re.compile(r"--[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9_-]*)*")
 BOOLEAN_FLAGS = {"--enable-prefix-caching", "--no-enable-prefix-caching", "--enforce-eager"}
 SPECULATIVE_METHODS = {"eagle", "eagle3", "ngram", "mtp", "draft_model"}
@@ -34,6 +35,7 @@ def launch_option_name(name, *, vllm):
     """Return a safe option name, allowing vLLM's documented nested JSON keys."""
     if vllm and name == _TENSOR_PARALLEL_ALIAS:
         return TENSOR_PARALLEL_FLAG
+    name = _SPECULATIVE_ALIAS.sub("--speculative-config", name)
     option = name.removesuffix("+") if vllm and "." in name else name
     if len(name) <= MAX_SANITIZE_KEY_CHARS and _OPTION_NAME.fullmatch(option):
         return name
@@ -42,7 +44,7 @@ def launch_option_name(name, *, vllm):
 
 def looks_like_launch_option(token, *, vllm):
     # Keep malformed option-like arguments separate so they cannot become another flag's value.
-    return token.lstrip().startswith("--") or (
+    return token.lstrip().startswith("--") or bool(_SPECULATIVE_ALIAS.match(token)) or (
         vllm and (token == _TENSOR_PARALLEL_ALIAS or token.startswith(_TENSOR_PARALLEL_ALIAS + "=")))
 
 
@@ -75,7 +77,7 @@ def _speculation(value, *, metadata=False):
     if "k" in value and "num_speculative_tokens" in value:
         raise ValueError("ambiguous speculative token count")
     count = value.get("num_speculative_tokens", value.get("k"))
-    if type(count) is not int or count <= 0:
+    if type(count) is not int or not 0 < count < 2**53:
         raise ValueError("unsupported speculative token count")
     return {"method": value["method"], "num_speculative_tokens": count}
 
@@ -211,6 +213,43 @@ def _parse(value, allowed_flags):
 def _sources(snapshot, field):
     row = snapshot.get("fields", {}).get(field) or {}
     return {key: value for key, value in row.items() if isinstance(value, dict)}
+
+
+def requested_speculation(deployment):
+    """Return the one readable recorded request, and whether an option is recorded without one."""
+    snapshot, declared, launched = deployment or {}, [], []
+
+    def read(value, **kwargs):
+        try:
+            return _speculation(value, **kwargs)
+        except (ValueError, TypeError, RecursionError):
+            return None
+
+    for row in _sources(snapshot, SETTING_FIELDS["--speculative-config"]).values():
+        if row.get("value") is not None:
+            declared.append(read(row["value"], metadata=True))
+    for row in _sources(snapshot, LAUNCH_FIELD).values():
+        args = row.get("value")
+        try:
+            args = shlex.split(args) if isinstance(args, str) else args
+        except ValueError:
+            launched.append(None)
+            continue
+        options = [str(arg).partition("=") for arg in args] if isinstance(args, list) else []
+        # "--specu" also covers the shortened forms of --speculative-config that vLLM's parser accepts.
+        options = [(name.replace("_", "-"), value) for name, _, value in options
+                   if name.replace("_", "-").startswith(("--specu", "--spec-"))]
+        # vLLM rejects a --spec-* option that repeats a config key, so beside a config it changes nothing read here.
+        configs = [read(value) if name == "--speculative-config" else None
+                   for name, value in options if name.startswith("--specu")]
+        # One unreadable option may override the readable ones in the same command, but says nothing about another source.
+        launched += [None] if options and (not configs or None in configs) else configs
+    # Only a readable declaration can settle an unreadable fact, and never against another readable one.
+    facts = declared + launched
+    readable = [value for value in facts if value]
+    settled = any(declared) or None not in facts
+    request = readable[0] if readable and settled and all(value == readable[0] for value in readable) else None
+    return request, bool(facts) and request is None
 
 
 def _same_context(before, after, *, allow_metadata_file_provenance=False):
