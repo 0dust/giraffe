@@ -51,11 +51,13 @@ def test_compare_prints_and_exports_the_changed_questions(tmp_path, capsys):
     assert "answer attempts" not in text
     assert "correct → incorrect · question-1 · 2/2 → 0/2 correct · " in text
     assert "baseline baseline-1-0 → current current-1-0" in text
+    assert "Token comparison at temperature 0" in text  # A separate section, shown beside the answer changes.
     assert "Private" not in text
 
     json_code, payload = cli(capsys, "compare", current, "--baseline", baseline, "--output-format", "json")
     assert json_code == code and not any(name in payload for name in PRIVATE)
     payload = json.loads(payload)
+    assert list(payload["token_comparison"]) == ["local"]
     target, = payload["answer_changes"]
     lost, = target["answer_changes"]["changes"]["correct_to_incorrect"]
     assert (target["target"], target["baseline_only"], lost["fixture_id"]) == ("local", False, "question-1")
@@ -165,8 +167,8 @@ def test_public_payloads_hide_identity_and_sanitize_names(tmp_path, capsys, web_
     stored = json.dumps(json.loads(saved_path.read_text())["baseline"], ensure_ascii=False)
     _, summary = cli(capsys, "report", saved_path, "--summary-md", markdown)
     _, text = cli(capsys, "compare", paths[0], "--baseline", paths[1])
-    # The verdict above and host memory below name targets as configured.
-    text = text[text.index("shop-[redacted] · Answer changes"):text.index("\nshop-$north:")]
+    # The verdict above and the token comparison below name targets as configured.
+    text = text[text.index("shop-[redacted] · Answer changes"):text.index("\nToken comparison at temperature 0")]
     for output in (wire, stored, html.read_text(), text):
         assert not any(raw in output for raw in ("$north", "$south", "$gone", "$19", "\x1b"))
     for output in (summary, markdown.read_text()):
