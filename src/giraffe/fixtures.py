@@ -27,6 +27,8 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
+from giraffe.message_content import (ImageData, accepted_content, image_count, images_omitted, text_chars,
+                                     without_quoted_images)
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
                            RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation,
@@ -1255,6 +1257,27 @@ def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
     return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
 
 
+def remove_quoted_images(record: RequestRecord, images: ImageData) -> None:
+    """Remove data quoted from these images from every field of a finished record.
+
+    A server can put it in any field, and a faulty one can return one question's data to another."""
+    if not images:
+        return
+    output, evidence = record.output, record.logprob_evidence
+    record.logprob_evidence = None  # Split into tokens, so it is not searched but dropped with the output's data.
+    for name in type(record).model_fields:
+        value = getattr(record, name)
+        cleaned = without_quoted_images(value, images)
+        if cleaned != value:
+            setattr(record, name, cleaned)
+    changed = record.output != output
+    # Kept tokens always rebuild the output, from their text or their bytes.
+    record.logprob_evidence = evidence.model_copy(update={"tokens": []}) if evidence and changed else evidence
+    if record.answer_diff and changed:
+        # Its positions point into the output.
+        record.answer_diff = record_answer_difference(record, record.evaluation.scorer, record.evaluation.expected)[1]
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -1275,7 +1298,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         "recall_diagnostic": None,
         "forbidden_matches": None,
         "evaluation": EvaluationEvidence(
-            messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
+            messages=spec.messages_without_images, scorer=spec.scorer, expected=spec.expected,
             expected_provided=spec.expected_provided or spec.expected is not None,
             rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
             must_not_contain=spec.must_not_contain,
@@ -1488,13 +1511,20 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
                 raise ValueError("scenario must be non-empty")
             if not spec.check_ids or set(spec.check_ids) - set(CHECK_NAMES):
                 raise ValueError("check_ids must contain supported check names")
+            for message in spec.messages:
+                if isinstance(message.get("content"), list):
+                    message["content"] = accepted_content(message["content"])
             if not spec.messages or any(
                 message.get("role") not in {"system", "user", "assistant"}
-                or not isinstance(message.get("content"), str)
-                or not message["content"].strip()
+                or not image_count(message.get("content")) and (
+                    not isinstance(message.get("content"), str) or not message["content"].strip())
                 for message in spec.messages
             ):
                 raise ValueError("messages must contain non-empty text and system/user/assistant roles")
+            if any(image_count(message["content"]) and message["role"] != "user" for message in spec.messages):
+                raise ValueError("only user messages can include images")
+            if any(images_omitted(message["content"]) for message in spec.messages):
+                raise ValueError("image data was removed when a run was saved; use the original image")
             if _RESERVED_OPTIONS.intersection(spec.options):
                 raise ValueError("options cannot override model/messages/stream/token budget/n")
             if spec.scorer in {"exact", "contains"} and (
@@ -1505,7 +1535,7 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
                 raise ValueError("json scorer requires a schema")
             if spec.schema_ is not None:
                 validated_json_schema(spec.schema_)
-            spec.input_chars = sum(len(message["content"]) for message in spec.messages)
+            spec.input_chars = sum(text_chars(message["content"]) for message in spec.messages)
             spec.workload = {**spec.workload, "request_source": "custom_fixtures"}
             ids.add(spec.fixture_id)
             fixtures.append(spec)

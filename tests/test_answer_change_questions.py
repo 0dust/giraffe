@@ -1,6 +1,7 @@
 """What identifies a question: its text, answer key and effective task constraints."""
 
 import asyncio
+import base64
 import json
 from itertools import count
 
@@ -288,6 +289,31 @@ def test_saved_tool_history_and_offered_tools_are_part_of_the_question(tmp_path,
         "task_compatibility_unknown": (2, 2)}
     calls_again = True
     changes = changes_between(run("calls-again"), baseline)
+    assert questions(changes) == (1, 0, 0, 0, 0) and attempts(changes) == (2, 0, 0, 0) and unmatched(changes) == (0, 0)
+
+
+def test_a_saved_image_is_part_of_the_question(tmp_path, monkeypatch):
+    """Runs keep the type, size and SHA-256 of an image, which is enough to tell questions apart."""
+    answer = "apple"
+
+    def run(label, image=b"first", detail="low"):
+        url = "data:image/png;base64," + base64.b64encode(image).decode()
+        config = RunConfig(
+            targets=[{"name": "local", "url": "http://target", "model": "candidate"}], checks=["correctness"],
+            request_source="request_pack", concurrency=1, stream=False, max_memory_mb=0,
+            request_pack={"version": 1, "cases": [{
+                "fixture_id": "fruit", "scorer": "exact", "expected": "apple",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "Which fruit?"},
+                    {"type": "image_url", "image_url": {"url": url, "detail": detail}}]}]}]})
+        return reloaded(run_virtual(monkeypatch, run_suite(config)), tmp_path / label)
+
+    transport(monkeypatch, lambda request: response(answer))
+    baseline = run("baseline")
+    assert reasons(changes_between(run("other-image", b"other"), baseline)) == {"question_changed": (2, 2)}
+    assert reasons(changes_between(run("other-detail", detail="high"), baseline)) == {"question_changed": (2, 2)}
+    answer = "pear"
+    changes = changes_between(run("same-image"), baseline)
     assert questions(changes) == (1, 0, 0, 0, 0) and attempts(changes) == (2, 0, 0, 0) and unmatched(changes) == (0, 0)
 
 

@@ -89,6 +89,7 @@ from .fixtures import (
 from .fixtures import builtin_fixtures as _builtin_fixtures
 from .identities import gateway_identities_only
 from .local_tokenizer import TokenizerUnavailable
+from .message_content import image_data, without_quoted_images
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
@@ -121,6 +122,7 @@ from .question_identity import GRADING_VERSIONS, question_version
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
+from .question_stack import question_images
 from .request_pack import pack_identity, pack_preview, pack_specs
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
@@ -357,14 +359,19 @@ class _Run:
         self.config = config
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
-        self.progress = progress
-        self.stop = stop_event or StopSignal()
-        self.start = clock.monotonic()
-        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         self.load_custom_specs: list[RequestSpec] = []
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.images = image_data(message for spec in questions for message in spec.messages)
+        for spec in questions:
+            spec.prepare_images()
+        self.progress = progress
+        self.stop = stop_event or StopSignal()
+        # After the questions are prepared: large images can take seconds, which no timing or limit may include.
+        self.start = clock.monotonic()
+        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency
@@ -1152,6 +1159,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if (defer_attribution or defer_policy or defer_access) and (context := getattr(client, "tls_context", None)) is not None:
                 run.deferred_tls_contexts[target.name] = context
             client.logprob_budget = run.logprob_budget
+            client.images = run.images
             client.on_response = lambda: run.endpoint_response(target.name)
             data = run.observations[target.name]["serving_telemetry"]
             data["host_configured"] = bool(target.host_metrics_url)
@@ -2542,7 +2550,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         # Evaluation is outside every target's lifetime, telemetry task and
         # generator monitor. Inference budgets do not shorten this phase.
         evaluation = asyncio.create_task(judge_records(
-            config, run.records, run.pack_specs, stop_event=run.stop,
+            config, run.records, run.pack_specs, images=run.images, stop_event=run.stop,
             progress=lambda event: run.emit(**event, phase="judging"),
         ))
         async def memory_watch():
@@ -2742,9 +2750,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
                      overall=overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
-                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest, checks=checks,
-                     requests=run.records, warnings=warnings, observations=observations,
-                     abort_reason=verdict_reason, limits_reached=sorted(run.limits_reached))
+                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest,
+                     requests=run.records, limits_reached=sorted(run.limits_reached),
+                     # Results can quote server text that is in no request, such as a runtime version or a model name
+                     # kept for comparison. Requests are already clean, and the manifest holds only the configuration.
+                     **without_quoted_images({"checks": checks, "warnings": warnings, "observations": observations,
+                                              "abort_reason": verdict_reason}, run.images))
     for record in report.requests:  # Hashing waits until measured work has finished.
         record.question_version = question_version(record)
     if outer_cancellation is not None:

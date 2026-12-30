@@ -32,7 +32,7 @@ from giraffe import __version__, run_wire, states
 from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.conditions import REQUEST_STATUS_ALIASES, REQUEST_STATUS_FILTERS, ConditionRequestIndex
 from giraffe import handoff
-from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport
+from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport, SavedConfig
 from giraffe.report_html import HTML_RUN_ID_META
 from giraffe.reporting import check_timing_violation_ids, reproduction_export
 from giraffe.summary_model import headline_detail, run_headline
@@ -103,7 +103,8 @@ def performance_selections(report: RunReport) -> dict:
     """The Performance tab's selections, each the `/api/runs/{id}/performance` value.
 
     Every target's default selection is embedded, with its default window and its
-    first EMBEDDED_WINDOWS_PER_TARGET windows; other windows are listed as not embedded.
+    first EMBEDDED_WINDOWS_PER_TARGET windows and every window their advice names; other
+    windows are listed as not embedded.
     The dispatch-ordered request series is shared by every selection of a target,
     as on the wire, so it is stored once per target; identical selections are
     stored once.
@@ -113,10 +114,11 @@ def performance_selections(report: RunReport) -> dict:
     keys: dict[str, int] = {}
     series: dict[str, Any] = {}
     errors: dict[str, str] = {}
+    measured: dict = {}
 
     def add(key: str, target: str | None, window: str | None) -> dict | None:
         try:
-            value = run_wire.saved_performance(report, target=target, window=window)
+            value = run_wire.saved_performance(report, target=target, window=window, measured=measured)
         except ValueError as error:
             errors[key] = str(error)
             return None
@@ -135,11 +137,18 @@ def performance_selections(report: RunReport) -> dict:
         name = available["target"]
         selected = add(f"{name}|", name, None)
         for entry in (selected or {}).get("targets", []):
-            for index, item in enumerate(entry.get("windows", [])):
-                if index < EMBEDDED_WINDOWS_PER_TARGET or item["id"] == entry.get("default_window"):
-                    add(f"{name}|{item['id']}", name, item["id"])
-                else:
-                    errors[f"{name}|{item['id']}"] = WINDOW_NOT_EMBEDDED
+            windows = [item["id"] for item in entry.get("windows", [])]
+            wanted = [wid for index, wid in enumerate(windows)
+                      if index < EMBEDDED_WINDOWS_PER_TARGET or wid == entry.get("default_window")]
+            for wid in wanted:  # Grows: advice in an embedded window must lead to an embedded window.
+                value = add(f"{name}|{wid}", name, wid)
+                for shown in (value or {}).get("targets", []):
+                    for row in shown["summaries"][wid]["metrics"].values():
+                        if row.get("action_window") and row["action_window"] not in wanted:
+                            wanted.append(row["action_window"])
+            for wid in windows:
+                if wid not in wanted:
+                    errors[f"{name}|{wid}"] = WINDOW_NOT_EMBEDDED
     return {"values": values, "keys": keys, "series": series, "errors": errors}
 
 
@@ -210,12 +219,17 @@ def _parse(arguments: list[str], mode: str, restart_target: str | None) -> argpa
     return parser().parse_args(command + arguments)
 
 
-def _configured(arguments: list[str], mode: str, restart_target: str | None, *, saved: dict | None = None) -> RunConfig:
+# A saved run keeps no image data, so its command needs the file the images came from.
+ORIGINAL_QUESTIONS_FLAG = "--request-pack <questions-file>"
+
+
+def _configured(arguments: list[str], mode: str, restart_target: str | None, *, saved: dict | None = None,
+                config_type: type[RunConfig] = RunConfig) -> RunConfig:
     from giraffe.cli_parser import configuration
 
     # Messages are for an interactive run, not for building a command.
     with contextlib.redirect_stderr(io.StringIO()):
-        return configuration(_parse(arguments, mode, restart_target), saved=saved)
+        return configuration(_parse(arguments, mode, restart_target), saved=saved, config_type=config_type)
 
 
 def _flag(value: Any) -> str:
@@ -303,7 +317,7 @@ def _check_blockers(saved: dict, checks: list[str], catalog: list[str], mode: st
             continue
         try:
             _configured(["--from", str(source), "--checks", ",".join([*checks, check])], mode, restart_target,
-                        saved=saved)
+                        saved=saved, config_type=SavedConfig)
         except ValidationError as error:
             items = error.errors(include_input=False, include_url=False)
             result[check] = _with_check_titles(_first_sentence(configuration_errors(items, saved)[0]["msg"]))
@@ -321,6 +335,7 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     report file that file (`--from FILE`, `source_kind` "file"). `portable` is a
     self-contained command: flags when they rebuild the exact configuration,
     otherwise the configuration embedded in a native shell command.
+    `needs_questions` is set when the run sent images: `from` then takes the original request pack.
     `needs_settings` names, per catalog check, why `--from` cannot add it.
     """
     saved = report.manifest.get("config") or {}
@@ -336,11 +351,15 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     try:
         values = deepcopy(saved)  # Validation must not change the report being exported.
         values.pop("restart_target", None)
-        config = RunConfig.model_validate(values)
+        config = SavedConfig.model_validate(values)
     except (ValueError, TypeError):
         return result
     result["checks"] = list(config.checks)
     result["needs_settings"] = _check_blockers(saved, list(config.checks), catalog, mode, restart_target, source)
+    if config.request_source == "request_pack" and config.request_pack and config.request_pack.has_images:
+        # The saved configuration has no image data, so only the original questions can run again.
+        result.update({"from": f"{result['from']} {ORIGINAL_QUESTIONS_FLAG}", "needs_questions": True})
+        return result
     flags = flags_command(config, mode=mode, restart_target=restart_target)
     if flags is not None:
         result["portable"] = {"kind": "flags", "command": program + " " + " ".join(map(handoff.shell_word, flags))}
