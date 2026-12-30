@@ -1838,7 +1838,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
         def with_identity(current):
             changes, remove = compute(current, token.report)
-            changes.update(report_revision_metadata(current, token.report, identity))
+            changes.update(report_revision_metadata(current, token.report, identity,
+                                                    repaired=bool(changes or remove)))
             return {**(extra or {}), **changes}, remove
 
         with run_folder_lock(directory, blocking=False), committing(token) as holds:

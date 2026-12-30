@@ -283,6 +283,47 @@ def test_a_recovery_without_an_identity_still_describes_the_report(tmp_path, mon
         assert main(["report", str(directory)]) == 0  # a retry without the fault
 
 
+def test_a_web_recovery_retry_without_an_identity_still_describes_the_report(tmp_path, monkeypatch):
+    directory = tmp_path / "run"
+    journal(directory, {"state": states.RUN_ERROR, "error": "Report could not be saved (disk full).",
+                        "error_kind": states.ERROR_KIND_REPORT_UNSAVED,
+                        "run_id": "old", "finished_at": "2000-01-01T00:00:00Z"})
+    original = storage._write_metadata
+    failed = []
+
+    def failing(target, metadata):
+        if (directory / "report.json").exists() and not failed:
+            failed.append(1)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        original(target, metadata)
+    monkeypatch.setattr(web, "_RECOVERY_SECONDS", 0.02)
+    monkeypatch.setattr(storage, "_write_metadata", failing)
+
+    async def served(done):
+        async with browser(tmp_path):
+            for _ in range(500):
+                if done(meta_of(directory)):
+                    return
+                await asyncio.sleep(0.01)
+            pytest.fail(f"The sweep never finished: {meta_of(directory)}")
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_identity", lambda *args: None)
+        asyncio.run(served(lambda meta: "error" not in meta))
+    assert failed
+    saved = json.loads((directory / "report.json").read_text())
+
+    def named():
+        meta = meta_of(directory)
+        assert (meta["state"], meta["run_id"], meta["finished_at"]) == (
+            states.RUN_INTERRUPTED, saved["run_id"], saved["finished_at"])
+        return meta
+    assert "report_identity" not in named()
+    assert main(["report", str(directory)]) == 0
+    named()
+    asyncio.run(served(lambda meta: "report_identity" in meta))  # a healthy sweep adds it
+    named()
+
+
 def cut(path):
     path.write_bytes(path.read_bytes()[:40])
 

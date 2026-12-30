@@ -458,12 +458,18 @@ def final_run_metadata(report: "models.RunReport | ReportFacts | None" = None, *
     return fields
 
 
-def report_revision_metadata(meta: dict, report: Any, identity: list[int] | None) -> dict:
+def report_revision_metadata(meta: dict, report: Any, identity: list[int] | None, *, repaired: bool) -> dict:
     """The fields naming the report ``meta`` was finished from, when ``identity`` (the validated
-    ``report_identity`` of ``report``) is not the one it records: always recorded together."""
-    if identity is None or meta.get("report_identity") == identity:
+    ``report_identity`` of ``report``) is not the one it records: always recorded together.
+
+    Only the identity is optional. A row ``repaired`` from ``report`` (recovered, or anything else
+    changed) looks settled afterwards and is not revisited, so it is named without one too."""
+    if not isinstance(report, ReportFacts):
         return {}
-    return {"report_identity": identity, "run_id": report.run_id, "finished_at": report.finished_at}
+    named = {"run_id": report.run_id, "finished_at": report.finished_at}
+    if identity is None:
+        return named if repaired else {}
+    return {} if meta.get("report_identity") == identity else {"report_identity": identity, **named}
 
 
 def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,
@@ -811,12 +817,9 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
         _, changes, remove = derived_run_metadata(directory, meta=meta, report=report, alive=alive, now=now)
         owned = meta.get("id") == directory.name
         repairs = bool(changes or remove)
-        if owned and isinstance(report, ReportFacts) and (published or repairs or meta.get("report_identity")):
-            identity = validated_report_identity(path, report)
-            revision = report_revision_metadata(meta, report, identity)
-            if identity is None and (published or repairs):
-                # Only the identity is optional: once repaired, the row looks settled and is not revisited.
-                revision = {"run_id": report.run_id, "finished_at": report.finished_at}
+        if owned and (published or repairs or meta.get("report_identity")):
+            revision = report_revision_metadata(meta, report, validated_report_identity(path, report),
+                                                repaired=published or repairs)
             changes.update({key: value for key, value in revision.items() if meta.get(key) != value})
         summary = directory / "summary.json"
         needs_write = owned and bool(changes or remove)
