@@ -93,7 +93,8 @@ async def test_surfaces_agree(tmp_path, case):
 
 @pytest.mark.parametrize("stopped", [False, True])
 @pytest.mark.parametrize("case_id", ["stop_cause", "stop_reason"])
-async def test_listing_decodes_no_request_row(tmp_path, monkeypatch, case_id, stopped):
+@pytest.mark.parametrize("header", [True, False])
+async def test_listing_decodes_no_request_row(tmp_path, monkeypatch, case_id, stopped, header):
     directory = running(tmp_path)
     writer = EvidenceWriter(directory)
     if stopped:
@@ -104,7 +105,12 @@ async def test_listing_decodes_no_request_row(tmp_path, monkeypatch, case_id, st
             scenario="warm", check_ids=["serving"], started_at="2026-10-27T10:00:00Z", status="completed",
             output="\n" + USER, workload={"case_id": case_id}))
     writer.close()
-    assert (directory / "evidence.jsonl").read_text().count(f'"case_id":"{case_id}"') == 100
+    path = directory / "evidence.jsonl"
+    assert path.read_text().count(f'"case_id":"{case_id}"') == 100
+    if not header:
+        rows = path.read_bytes().splitlines(keepends=True)
+        path.write_bytes(b"".join(sorted(rows[1:], key=lambda row: b'"type":"record"' not in row)))
+        assert path.read_bytes().startswith(b'{"type":"record",')
     decoded = []
     loads = json.loads
 
@@ -116,8 +122,11 @@ async def test_listing_decodes_no_request_row(tmp_path, monkeypatch, case_id, st
 
     async with browser(tmp_path) as api:
         monkeypatch.setattr(json, "loads", watch)
-        response = await api.get("/api/runs")
+        # The first listing probes the journal; later ones use what the server cached.
+        listed = [(await api.get("/api/runs")).json()["runs"][0] for _ in range(3)]
         assert decoded == []
         assert (await api.get("/api/runs/cli")).status_code == 200
-        assert len(decoded) == 100  # The detail view does decode them, so the watch works.
-    assert response.json()["runs"][0]["stop_kind"] == ("user" if stopped else None)
+        # The detail view does decode rows, so the watch works; without a header it stops at the first.
+        assert len(decoded) == (100 if header else 1)
+    assert [row["stop_kind"] for row in listed] == ["user" if stopped and header else None] * 3
+    assert journal_intact(directory) is header

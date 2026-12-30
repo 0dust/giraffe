@@ -33,6 +33,8 @@ CURRENT_HEADER_PREFIXES = tuple(_line_start({**start, "schema_version": CURRENT_
                                 for start in (LOCKED_HEADER, {"type": "header"}))
 # How a stop-cause line starts, so finding one parses no other line.
 STOP_CAUSE_PREFIX = _line_start({"type": "stop_cause"})
+# How a request row starts, so the header probe rejects one without parsing it.
+RECORD_PREFIX = _line_start({"type": "record"})
 # Bound on the header line the probe holds in memory.
 MAX_HEADER_PROBE_BYTES = 1024 * 1024
 _HEADER_SCAN_CHUNK = 64 * 1024
@@ -190,6 +192,8 @@ def header_usable(stream: BinaryIO) -> bool:
     """
     stream.seek(0)
     raw = stream.readline(MAX_HEADER_PROBE_BYTES)
+    if raw.startswith(RECORD_PREFIX):
+        return False  # Listing runs probes a journal without a header on every call.
     if raw.endswith(b"\n"):
         return isinstance(_parse(raw), HeaderLine)
     # Shorter than the bound: empty, or an interrupted first append.
