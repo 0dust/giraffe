@@ -1,5 +1,9 @@
 """Long-poll fetching, bounded delta merging, and visibility without sockets."""
 
+import json
+
+import pytest
+
 from tests.test_ui_navigation import run_browser_script
 
 
@@ -129,6 +133,41 @@ await page.run(`
   assert.equal(paths.filter(path=>path==='/api/storage').length,0);
   renderDetail();renderDetail();for(let i=0;i<3;i++)await Promise.resolve();
   assert.equal(paths.filter(path=>path.endsWith('/performance')).length,1);
+})()
+`);
+""")
+
+
+@pytest.mark.realtime(reason="runs the page in a Node subprocess; the final fetch is held, not timed")
+@pytest.mark.parametrize("live_kind, event_kind, heading", [
+    (None, "user", "Stopped by you"), ("user", None, "Run could not finish"), (None, "duration", "Run could not finish")])
+def test_switching_tabs_while_the_final_report_loads_shows_the_announced_stop(live_kind, event_kind, heading):
+    run_browser_script(f"const kinds={json.dumps([live_kind, event_kind])},heading={json.dumps(heading)};" + r"""
+const page=await browser();await page.run('init()');
+await page.run(`
+(async()=>{
+  const [liveKind,eventKind]=${JSON.stringify(kinds)},heading=${JSON.stringify(heading)};
+  schedulePoll=()=>{};
+  const config=state.config,final={id:'live',state:'completed',seq:3,stop_kind:eventKind,report:{run_id:'live',overall:'inconclusive',
+    finding:{headline:'Final headline',detail:''},comparison_summary:{current_acceptance:'inconclusive',comparison_status:'absent'},
+    checks:[],requests:[],manifest:{config}}};
+  let detailReads=0,finish;
+  api=async path=>{
+    if(path==='/api/runs/live')return ++detailReads===1?{id:'live',state:'running',seq:1,config,events:[],stop_kind:liveKind}
+      :new Promise(resolve=>{finish=()=>resolve(final);});
+    if(path.includes('/events?'))return {seq:2,reset:false,state:'completed',abort_reason:'Reworded stop.',stop_kind:eventKind,events:[],records:[],checks:[]};
+    if(path.endsWith('/performance'))return {targets:[]};
+    if(path==='/api/runs')return {runs:[final]};
+    throw Error('Unexpected request '+path);
+  };
+  location.hash='#runs/live';await route();
+  const polled=pollDetail(state.routeVersion);
+  for(let i=0;i<20&&!finish;i++)await Promise.resolve();
+  assert(finish);assert.equal(state.detail.report,undefined);
+  location.hash='#runs/live/performance';await route();
+  assert(nodes['#main'].innerHTML.includes('<h1>'+heading+'</h1>'),nodes['#main'].innerHTML.slice(0,300));
+  finish();await polled;
+  assert(nodes['#main'].innerHTML.includes('<h1>Final headline</h1>'));
 })()
 `);
 """)

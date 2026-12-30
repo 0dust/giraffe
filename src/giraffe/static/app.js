@@ -328,7 +328,7 @@ async function runEvents(id, after=0, generation=state.pollGeneration) {
   }finally{if(state.eventAbort===controller)state.eventAbort=null;}
 }
 function mergeRunEvents(detail, delta) {
-  const events=delta.events || [],keys=['state','progress','live_request_count','live_request_summary','live_preparations','timeout_warnings','phases','error','abort_reason','scale_down_control'];
+  const events=delta.events || [],keys=['state','progress','live_request_count','live_request_summary','live_preparations','timeout_warnings','phases','error','abort_reason','stop_kind','scale_down_control'];
   for(const event of events)for(const key of keys)if(Object.hasOwn(event,key))detail[key]=event[key];
   for(const key of keys)if(Object.hasOwn(delta,key))detail[key]=delta[key];
   detail.activity=delta.activity ?? null;
