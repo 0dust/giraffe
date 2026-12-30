@@ -18,6 +18,7 @@ import re
 
 from . import states
 from .availability import action_commands, window_check_ids
+from .display_format import quantity
 from .load_observations import WINDOW_TOLERANCE_MS, load_stage_window_consistent
 from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
@@ -418,7 +419,11 @@ def _observed_interval(records):
     return (min(starts), max(ends)) if starts and ends else (None, None)
 
 
-def _request_series(records):
+def _request_series(records, observation):
+    restore = observation.get("lmcache_restore")
+    linked = restore.get("requests") if isinstance(restore, dict) else None
+    partial = restore.get("partial_requests") if isinstance(restore, dict) else None
+    unavailable = restore.get("unavailable") if isinstance(restore, dict) else None
     rows = []
     for number, record in enumerate(records, 1):
         modern = getattr(record, "timing_schema", 0) >= 1
@@ -447,6 +452,16 @@ def _request_series(records):
                     "reasoning_tokens": record.reasoning_tokens,
                     "tpot_estimate_ms": 1000 / generation_pace if generation_pace else None,
                     "tpot_direct_ms": getattr(record, "tpot_direct_ms", None) if modern else None}))
+        if isinstance(linked, dict):
+            rows[-1]["lmcache_restore"] = linked.get(record.id)
+            if restore.get("reason"):
+                rows[-1]["lmcache_error"] = restore["reason"]
+            if restore.get("skipped_lines"):
+                rows[-1]["lmcache_skipped_lines"] = restore["skipped_lines"]
+            if isinstance(partial, dict) and record.id in partial:
+                rows[-1]["lmcache_partial"] = partial[record.id]
+            if isinstance(unavailable, dict) and record.id in unavailable:
+                rows[-1]["lmcache_unavailable"] = unavailable[record.id]
     return rows
 
 
@@ -1247,7 +1262,8 @@ def build_performance(report, *, target=None, window=None):
         for entry in stored.get("targets", []):
             records = sorted((r for r in report.requests if r.target == entry["target"] and r.identity is None),
                              key=lambda r: (r.dispatch_ms is None, r.dispatch_ms or 0, r.started_at, r.id))
-            entry["request_series"] = _request_series(records)
+            observation = report.observations.get("targets", {}).get(entry["target"], {})
+            entry["request_series"] = _request_series(records, observation)
         return _display_performance_names(stored, report)
     requested_window = window
     config_targets = report.manifest.get("config", {}).get("targets", [])
@@ -1262,8 +1278,8 @@ def build_performance(report, *, target=None, window=None):
     for name in [selected] if selected is not None else []:
         records = [r for r in report.requests if r.target == name and r.identity is None]
         records.sort(key=lambda r: (r.dispatch_ms is None, r.dispatch_ms if r.dispatch_ms is not None else 0, r.started_at, r.id))
-        series = _request_series(records)
         observation = report.observations.get("targets", {}).get(name, {})
+        series = _request_series(records, observation)
         groups, cohorts, default, windows = _window_catalog(name, records, observation)
         default_window = f"full:{default}" if default is not None else "full"
         selected_window = requested_window if requested_window is not None else default_window
@@ -1370,7 +1386,7 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                     note.append(f"same as {same}: no reasoning in this window")
                 if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
                     note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
-                rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (f" ({'; '.join(note)})" if note else "")))
+                rows.append((row["label"], quantity(row["value"], row["unit"]) + (f" ({'; '.join(note)})" if note else "")))
             elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)
             else:

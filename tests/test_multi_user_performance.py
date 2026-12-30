@@ -289,6 +289,8 @@ def test_scheduled_user_timing_and_acceptance_qualify_observed_work(monkeypatch,
     compared = compare_baseline(current, baseline)
     expected = "inconclusive" if warning else "fail"
     assert compared.baseline["status"] == expected
+    assert compared.baseline["comparability"] == (
+        "comparable" if work == "same" else "unknown" if work == "missing_input" else "not_comparable")
     rows = compared.baseline["targets"][0]["comparisons"]
     completion = [row for row in rows if row["metric"] == "latency_ms"]
     acceptance = [row for row in rows if row["metric"] == "user_acceptance"]

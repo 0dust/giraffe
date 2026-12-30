@@ -932,17 +932,354 @@ def test_shifted_work_or_shape_mix_prevents_attributing_acceptance_change(change
     assert comparison['summary_counts'].get(change, 0) == 0
 
 
-def test_work_exclusion_for_unaccepted_baseline_does_not_taint_target():
+SCOPE = 'Short input → Short output · maintained concurrency '
+UNMATCHED = ('1 load level(s) could not be matched between the runs. Rerun both with matching requests to compare them; '
+             'longer load windows help saved prompts match.')
+
+
+def set_acceptance(run, status, *levels):
+    for point in run.checks[0].metrics['points']:
+        if point['level'] in levels:
+            point['status'] = point['groups'][0]['status'] = status
+
+
+def level_records(run, level):
+    return [record for record in run.requests if record.load_point['level'] == level]
+
+
+def change_prompts(run, *levels):
+    for level in levels:
+        level_records(run, level)[0].fixture_id = 'different'
+
+
+def drop_level(run, level):
+    metrics = run.checks[0].metrics
+    metrics['points'] = [point for point in metrics['points'] if point['level'] != level]
+    run.requests = [record for record in run.requests if record.load_point['level'] != level]
+
+
+def send_nothing(run, level):
+    point = next(point for point in run.checks[0].metrics['points'] if point['level'] == level)
+    point.update(status='inconclusive', dispatched=0, request_ids=[], groups=[])
+    run.requests = [record for record in run.requests if record.load_point['level'] != level]
+
+
+def compared_levels(current, old):
+    from giraffe.reporting import comparison_summary
+
+    compared = compare_baseline(current, old)
+    target = compared.baseline['targets'][0]
+    check = next(check for check in compared.checks if check.id == 'baseline')
+    return target, comparison_summary(compared)['load_levels'], check.reasons
+
+
+@pytest.mark.parametrize('baseline_status', ['fail', 'inconclusive'])
+def test_work_exclusion_for_unaccepted_baseline_makes_target_inconclusive(baseline_status):
     old, current = concurrent_report(), concurrent_report()
     for run in (old, current):
-        point = run.checks[0].metrics['points'][1]
-        point['status'] = point['groups'][0]['status'] = 'fail'
-    next(r for r in current.requests if r.load_point['level'] == 4).fixture_id = 'different'
-    target = compare_baseline(current, old).baseline['targets'][0]
-    assert target['status'] == target['load_test']['status'] == 'pass'
+        set_acceptance(run, baseline_status, 4)
+    change_prompts(current, 4)
+    target, sentences, reasons = compared_levels(current, old)
+    assert target['status'] == target['load_test']['status'] == 'inconclusive'
+    assert [row['comparison'] for row in target['load_test']['points']] == ['compared', 'excluded']
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f'Load levels not compared: {SCOPE}4 (Requested work differs: fixtures).']
+    assert target['load_test']['reason'].endswith(UNMATCHED)
+    assert 'Preservation' not in target['load_test']['reason']
+    assert reasons[0].code == 'baseline_load_acceptance_unverified' and reasons[0].params['unmatched_levels'] == 1
     assert not target['reasons'] and target['load_exclusions']
     assert target['load_exclusions'][0]['load_point']['level'] == 4
     assert 'fixtures' in target['load_exclusions'][0]['reason']
+
+
+def test_every_matched_level_is_named_as_compared():
+    target, sentences, _ = compared_levels(concurrent_report(), concurrent_report())
+    assert target['status'] == 'pass' and sentences == ['All 2 tested load levels were compared.']
+    assert not any('unmatched' in row for row in target['load_test']['points'])
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_excluding_every_level_cannot_conclude(accepted):
+    old, current = concurrent_report(), concurrent_report()
+    if not accepted:
+        for run in (old, current):
+            set_acceptance(run, 'fail', 1, 4)
+    change_prompts(current, 1, 4)
+    target, sentences, _ = compared_levels(current, old)
+    assert target['status'] == 'inconclusive'
+    assert sentences == [f'Load levels not compared: {SCOPE}1, 4 (Requested work differs: fixtures).']
+    assert '2 load level(s) could not be matched' in target['summary']
+    assert ('Preservation of previously accepted load is unverified.' in target['summary']) == accepted
+
+
+@pytest.mark.parametrize('regression', ['metric', 'lost_level'])
+def test_regression_alongside_an_excluded_level_fails_and_lists_the_exclusion(regression):
+    old, current = concurrent_report(), concurrent_report()
+    if regression == 'metric':
+        for record in level_records(current, 1):
+            record.elapsed_ms = 100
+    else:
+        set_acceptance(current, 'fail', 1)
+    change_prompts(current, 4)
+    target, sentences, _ = compared_levels(current, old)
+    assert target['status'] == 'fail'
+    assert target['load_test']['status'] == ('fail' if regression == 'lost_level' else 'inconclusive')
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f'Load levels not compared: {SCOPE}4 (Requested work differs: fixtures).']
+
+
+@pytest.mark.parametrize('status,expected', [('pass', 'pass'), ('fail', 'inconclusive')])
+def test_shifted_mix_excludes_a_level_unless_both_runs_accepted_it(status, expected):
+    old, current = concurrent_report(10), concurrent_report(10)
+    for run, share in [(old, 5), (current, 7)]:
+        set_acceptance(run, status, 4)
+        for index, record in enumerate(level_records(run, 4)):
+            record.fixture_id = 'a' if index < share else 'b'
+    target, sentences, _ = compared_levels(current, old)
+    assert target['status'] == target['load_test']['status'] == expected
+    assert sentences == (['All 2 tested load levels were compared.'] if status == 'pass' else [
+        f'Load levels compared: {SCOPE}1.',
+        f'Load levels not compared: {SCOPE}4 (Request mix shifted by more than 10 percentage points).'])
+
+
+@pytest.mark.parametrize('change,side,status,reason', [
+    (drop_level, 'baseline', 'pass', 'Not tested in the baseline run'),
+    (drop_level, 'current', 'inconclusive', 'Not tested in the current run'),
+    (send_nothing, 'baseline', 'pass', 'No requests were sent in the baseline run'),
+    (send_nothing, 'current', 'inconclusive', 'No requests were sent in the current run')])
+def test_level_with_requests_from_one_run_blocks_only_when_the_baseline_sent_them(change, side, status, reason):
+    old, current = concurrent_report(), concurrent_report()
+    set_acceptance(old, 'fail', 4)
+    change(old if side == 'baseline' else current, 4)
+    target, sentences, reasons = compared_levels(current, old)
+    assert target['status'] == target['load_test']['status'] == status
+    assert sentences == [f'Load levels compared: {SCOPE}1.', f'Load levels not compared: {SCOPE}4 ({reason}).']
+    assert [row.params['unmatched_levels'] for row in reasons] == ([1] if status == 'inconclusive' else [])
+
+
+@pytest.mark.parametrize('only_level', [True, False])
+@pytest.mark.parametrize('side,change,status', [('current', 'lost', 'fail'), ('baseline', 'gained', 'pass')])
+def test_level_that_failed_before_sending_is_compared_on_acceptance_only(side, change, status, only_level):
+    old, current = concurrent_report(), concurrent_report()
+    run = current if side == 'current' else old
+    send_nothing(run, 4)
+    run.checks[0].metrics['points'][1].update(status='fail', reason_code='calibration_failed',
+                                              reason='Input calibration failed.',
+                                              groups=[{'shape': 'short_short', 'status': 'fail'}])
+    if only_level:
+        for report in (old, current):
+            drop_level(report, 1)
+    target, sentences, _ = compared_levels(current, old)
+    row = target['load_test']['points'][-1]
+    assert (target['status'], row['acceptance_change'], row['comparison']) == (status, change, 'acceptance_only')
+    assert sentences == ([] if only_level else [f'Load levels compared: {SCOPE}1.']) + [
+        f'Load levels compared on acceptance only: {SCOPE}4 (No requests were sent in the {side} run).']
+    assert 'could not be matched' not in target['summary']
+
+
+def noisy_cached_report(count=24, *, cached_ms=95):
+    """One level whose pooled metrics all vary too much to conclude, so only cached and uncached rows can."""
+    run = concurrent_report(count)
+    drop_level(run, 1)
+    set_acceptance(run, 'inconclusive', 4)
+    for index, record in enumerate(level_records(run, 4)):
+        cached = index % 2 == 0
+        record.stream, record.input_tokens, record.cached_prompt_tokens = True, 100, 90 if cached else 0
+        record.first_output_ms = record.arrival_first_output_ms = (cached_ms if cached else 965) + index % 3
+        record.elapsed_ms = record.arrival_elapsed_ms = 1000 if index % 4 < 2 else 5000
+        record.score = index % 4 != 3
+        if index % 8 > 5:
+            record.status, record.valid, record.score = 'failed', False, None
+    return run
+
+
+@pytest.mark.parametrize('cached_ms,status,comparison', [(173, 'fail', 'compared'), (95, 'inconclusive', 'insufficient')])
+def test_level_that_fails_only_on_cached_first_answers_is_compared(cached_ms, status, comparison):
+    target, sentences, _ = compared_levels(noisy_cached_report(cached_ms=cached_ms), noisy_cached_report())
+    concluded = {row['metric']: row['status'] for row in target['comparisons'] if row['status'] != 'inconclusive'}
+    assert concluded == {'first_output_uncached_ms': 'pass', 'first_output_cached_ms': 'fail' if status == 'fail' else 'pass'}
+    assert target['status'] == status
+    assert [row['comparison'] for row in target['load_test']['points']] == [comparison]
+    assert sentences == (['The tested load level was compared.'] if status == 'fail' else [
+        f'Load levels with too little evidence: {SCOPE}4; see comparison details.'])
+
+
+@pytest.mark.parametrize('matched', [True, False])
+def test_any_metric_that_alone_fails_a_level_marks_it_compared(monkeypatch, matched):
+    from giraffe import reporting
+
+    old, current = noisy_cached_report(32), noisy_cached_report(32)  # Enough completed answers for p95 rows.
+    if not matched:  # The level's saved result differs, but its requests still give metrics.
+        current.checks[0].metrics['points'][0]['groups'] = [{'shape': 'long_short', 'status': 'inconclusive'}]
+    metrics = {row['metric'] for row in compared_levels(current, old)[0]['comparisons']}
+    assert metrics >= {'latency_ms', 'latency_p95_ms', 'error_rate', 'correctness_rate', *reporting._CACHE_SPLIT_METRICS}
+    for metric in metrics:
+        def only_failure(name, *args, **kwargs):
+            return ({'metric': name, 'status': 'fail', 'worsening': 90, 'worsening_interval_95': [80, 99], 'reason': 'Slower.'}
+                    if name == metric else {'metric': name, 'status': 'inconclusive', 'reason': 'Varies.'})
+        monkeypatch.setattr(reporting, '_compare_metric', only_failure)
+        target, _, _ = compared_levels(current, old)
+        assert [row['metric'] for row in target['comparisons'] if row['status'] == 'fail'] == [metric]
+        assert (target['status'], target['load_test']['points'][0]['comparison']) == (
+            'fail', 'compared' if matched else 'partial'), metric
+
+
+@pytest.mark.parametrize('dispatched', [None, 0])
+def test_baseline_dispatch_count_that_its_records_contradict_cannot_pass(dispatched):
+    old, current = concurrent_report(), concurrent_report()
+    set_acceptance(old, 'fail', 4)
+    set_acceptance(current, 'fail', 4)
+    change_prompts(current, 4)
+    old.checks[0].metrics['points'][1]['dispatched'] = dispatched
+    target, sentences, reasons = compared_levels(current, old)
+    assert target['status'] == target['load_test']['status'] == 'inconclusive'
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f'Load levels not compared: {SCOPE}4 (Dispatched request metadata is incomplete).']
+    assert reasons[0].params['unmatched_levels'] == 1
+
+
+def test_matched_level_with_too_little_evidence_keeps_the_verdict():
+    old, current = concurrent_report(), concurrent_report()
+    for run in (old, current):
+        point = run.checks[0].metrics['points'][1]
+        run.requests = [r for r in run.requests if r.id not in point['request_ids'][2:]]
+        point.update(request_ids=point['request_ids'][:2], dispatched=2)
+        set_acceptance(run, 'inconclusive', 4)
+    target, sentences, _ = compared_levels(current, old)
+    assert target['status'] == 'pass'
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f'Load levels with too little evidence: {SCOPE}4; see comparison details.']
+
+
+@pytest.mark.parametrize('errors,status', [(False, 'inconclusive'), (True, 'fail')])
+def test_level_with_changed_stream_options_is_partly_compared(errors, status):
+    old, current = concurrent_report(), concurrent_report()
+    for run in (old, current):
+        set_acceptance(run, 'fail', 4)
+        for record in run.requests:
+            record.stream = record.requested_stream_logprobs = record.requested_stream_usage = True
+    for record in level_records(current, 4):
+        record.requested_stream_logprobs = False
+        if errors:
+            record.status, record.valid, record.score = 'failed', False, None
+    target, sentences, _ = compared_levels(current, old)
+    assert target['status'] == status
+    row = target['load_test']['points'][1]
+    assert row['comparison'] == 'partial'
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f"Load levels partly compared: {SCOPE}4 ({row['unmatched'].rstrip('.')})."]
+
+
+def test_load_level_sentences_group_rates_bursts_and_reasons():
+    from giraffe.reporting import load_level_sentences
+
+    def row(rate, comparison, **values):
+        point = {'shape': 'short_short', 'pattern': 'constant', 'level': None, 'rate': rate, 'bursts': values.pop('bursts', None)}
+        return {'current': point, 'baseline': None, 'comparison': comparison, **values}
+
+    scope = 'Short input → Short output · constant arrivals · '
+    assert load_level_sentences({'load_test': {'points': [
+        row(1, 'compared'), row(2.5, 'compared'), row(1, 'compared', bursts={'factor': 2}),
+        row(5.0, 'compared'), row(5.000001, 'excluded', unmatched='First.'),
+        row(10, 'excluded', unmatched='Second.')]}}) == [
+        f'Load levels compared: {scope}1, 2.5, 5 requests/second; {scope}1 requests/second + bursts.',
+        f'Load levels not compared: {scope}5.000001 requests/second (First); {scope}10 requests/second (Second).']
+
+
+def test_load_level_sentences_separate_workloads_that_share_a_shape():
+    from giraffe.reporting import load_level_sentences
+
+    def row(kind, level, comparison, **values):
+        point = {'type': kind, 'shape': 'long_short', 'pattern': 'concurrent', 'level': level, 'rate': None}
+        return {'current': point, 'baseline': None, 'comparison': comparison, **values}
+
+    scope = 'Long input → Short output · maintained concurrency '
+    assert load_level_sentences({'load_test': {'points': [
+        row('combinations', 1, 'compared'), row('combinations', 4, 'compared'),
+        row('stress', 1, 'compared'), row('stress', 4, 'excluded', unmatched='First.')]}}) == [
+        f'Load levels compared: {scope}1, 4; Token stress · {scope}1.',
+        f'Load levels not compared: Token stress · {scope}4 (First).']
+
+
+def excluded_level_reports(status):
+    old, current = concurrent_report(), concurrent_report()
+    old.run_id = 'before'
+    if status != 'pass':
+        change_prompts(current, 4)
+    if status == 'fail':
+        for record in level_records(current, 1):
+            record.elapsed_ms = 100
+    return current, old
+
+
+@pytest.mark.parametrize('status,exit_code', [('pass', 0), ('fail', 1), ('inconclusive', 2)])
+def test_every_python_surface_shows_the_same_load_level_sentences(tmp_path, capsys, status, exit_code):
+    import html
+    import xml.etree.ElementTree as ET
+
+    from giraffe.ci_output import write_junit
+    from giraffe.cli import main
+    from giraffe.report_export import _noscript
+    from giraffe.reporting import comparison_summary, write_report
+    from giraffe.summary_model import build_run_summary
+    from giraffe.summary_text import extra_section
+
+    current, old = excluded_level_reports(status)
+    compared = compare_baseline(current, old)
+    comparison = comparison_summary(compared)
+    sentences = comparison['load_levels']
+    assert len(sentences) == (1 if status == 'pass' else 2)
+
+    args = ['compare', str(write_report(current, tmp_path / 'after')), '--baseline',
+            str(write_report(old, tmp_path / 'before'))]
+    capsys.readouterr()
+    assert main(args) == exit_code
+    lines = capsys.readouterr().out.splitlines()
+    verdict = next(index for index, line in enumerate(lines) if line.startswith(f'Comparison: {status}.'))
+    assert lines[verdict - len(sentences):verdict] == sentences
+    assert main([*args, '--output-format', 'json']) == exit_code
+    assert json.loads(capsys.readouterr().out)['comparison']['load_levels'] == sentences
+
+    summary = build_run_summary(compared)
+    section = next(section for section in summary.sections if section.kind == 'baseline')
+    assert extra_section(summary, section)[1][1:len(sentences) + 1] == [(1, sentence) for sentence in sentences]
+
+    write_junit(compared, tmp_path / 'junit.xml')
+    case = ET.parse(tmp_path / 'junit.xml').find(".//testcase[@name='baseline']")
+    assert case.find('system-out').text.splitlines()[1:] == sentences
+
+    fallback = _noscript(compared, 'report.json', comparison)
+    assert all(f'<p>{html.escape(sentence)}</p>' in fallback for sentence in sentences)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+@pytest.mark.parametrize('status', ['pass', 'fail', 'inconclusive'])
+def test_run_page_shows_load_level_sentences_with_the_comparison_reason(status):
+    from giraffe.run_wire import api_report
+    from tests.test_ux_results import run_render_checks
+
+    value = api_report(compare_baseline(*excluded_level_reports(status)))
+    value['comparison_summary']['load_levels'].append('Escaped <b>level</b>.')
+    run_render_checks('const value=' + json.dumps(value) + ';' + r"""
+state.detail={id:'run',report:value};
+const html=renderBaselineSummary(value,'pass'),{load_levels,reason}=value.comparison_summary;
+if(value.baseline.status==='inconclusive')for(const text of [reason,...load_levels])
+  assert(html.includes(`<p class="comparison-summary-reason">${escape(text)}</p>`),html);
+else{
+  assert(html.includes(`${escape([reason,...load_levels].join(' '))}</p>`),html);
+  assert(!html.includes('<p class="comparison-summary-reason">'));
+}
+assert(!html.includes('<b>level'));
+""")
+
+
+def test_load_level_sentences_name_the_target_on_multi_target_runs():
+    from giraffe.reporting import comparison_summary
+
+    compared = compare_baseline(concurrent_report(), concurrent_report())
+    compared.baseline['targets'].append({**compared.baseline['targets'][0], 'target': 'second'})
+    assert comparison_summary(compared)['load_levels'] == [
+        'local: All 2 tested load levels were compared.', 'second: All 2 tested load levels were compared.']
 
 
 @pytest.mark.parametrize('field,value,change', [('client_mean_inflight', 3.6, 'gained'),

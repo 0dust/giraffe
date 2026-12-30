@@ -8,8 +8,10 @@ from pathlib import Path
 from . import states
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
-from .summary_model import CheckLine, RunSummary, build_run_summary, check_name, detail_lines
+from .reporting import load_level_sentences
+from .summary_model import CheckLine, RunSummary, TaskResult, build_run_summary, check_name, detail_lines
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
+                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
                            check_status_label, load_workload_lines, load_workloads_title, report_files,
                            telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows, unselected_hint)
@@ -28,8 +30,10 @@ def write_junit(report: RunReport, path: Path) -> None:
     A baseline regression never changes a check's own testcase; its verdict is the ``baseline`` testcase, so a
     run whose only problem is a regression still has a failing suite."""
     rows = sorted(build_run_summary(report).checks, key=lambda row: row.position)
+    load_levels = {target.get("target"): "\n".join(load_level_sentences(target))
+                   for target in (report.baseline or {}).get("targets", [])}
     rows += [CheckLine(check.target, states.CHECK_ID_BASELINE, check_name(check), check.status,
-                       " ".join(check.summary.split()), len(rows) + index)
+                       " ".join(check.summary.split()), len(rows) + index, detail=load_levels.get(check.target, ""))
              for index, check in enumerate(check for check in report.checks if check.id == states.CHECK_ID_BASELINE)]
 
     def counts(selected):
@@ -89,6 +93,13 @@ def _md(value: object, *, table_cell: bool = False) -> str:
     text = re.sub(r"^(\s*)([#*_~+\-\[!])", r"\1\\\2", text)
     text = re.sub(r"^(\s*\d{1,9})([.)])(?=\s)", r"\1\\\2", text)
     return text.replace("|", r"\|") if table_cell else text
+
+
+def _md_task_name(name: str) -> str:
+    """Keep the terminal's escapes for controls and backslashes inside a literal table cell."""
+    text = repr(name)[1:-1].replace("|", r"\|")
+    fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    return f"{fence} {text} {fence}"
 
 
 def _md_detail(detail: str) -> list[str]:
@@ -153,7 +164,7 @@ def _capped(lines: list[tuple[int, str]], where: str) -> list[tuple[int, str]]:
 def _bounded(lines: list[str], where: str) -> list[str]:
     """Drop whole detail sections from the end until the Markdown fits STEP_SUMMARY_LIMIT_BYTES.
 
-    The verdict block and the Report section always stay; a section is never cut part-way, so no table is split."""
+    Keep the verdict, report paths and any task results (which exist only in this summary)."""
     def size(parts: list[str]) -> int:
         return len("\n".join(parts).encode("utf-8"))
 
@@ -161,8 +172,9 @@ def _bounded(lines: list[str], where: str) -> list[str]:
         return lines
     starts = [index for index, line in enumerate(lines) if line.startswith("### ")]
     head, sections = lines[:starts[0]] if starts else lines, [lines[a:b] for a, b in zip(starts, [*starts[1:], len(lines)])]
-    keep = [section for section in sections if section[0] == "### Report"]
-    details = [section for section in sections if section[0] != "### Report"]
+    required = {"### Report", f"### {TASK_RESULTS_TITLE}"}
+    keep = [section for section in sections if section[0] in required]
+    details = [section for section in sections if section[0] not in required]
     note = [_md(f"Some sections were left out to fit the GitHub step summary limit; see {where}."), ""]
     while details and size([*head, *(line for part in details for line in part), *note, *(line for part in keep for line in part)]) > STEP_SUMMARY_LIMIT_BYTES:
         details.pop()
@@ -198,6 +210,11 @@ def _md_lines(summary: RunSummary) -> list[str]:
             lines.extend([f"### {_md(load_workloads_title(summary, target))}", ""])
             lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text, _ in load_workload_lines(summary.load_workloads[target]))
             lines.append("")
+    if summary.task_results:
+        lines.extend([f"### {TASK_RESULTS_TITLE}", "", "| Target | Task | Result |", "| --- | --- | --- |"])
+        lines.extend(f"| {_md_task_name(task.target)} | {_md_task_name(task.task_id)} | {task_result_label(task)} |"
+                     for task in summary.task_results)
+        lines.extend(["", TASK_RESULTS_NOTE, ""])
     for target in summary.targets:
         found = [item for item in summary.optional if item.target == target]
         if found:
@@ -246,15 +263,19 @@ def _md_lines(summary: RunSummary) -> list[str]:
 
 
 def write_summary_md(report: RunReport, path: Path, json_path: Path | None = None, *, html_path: Path | None = None,
-                     directory: Path | None = None) -> None:
+                     directory: Path | None = None, task_results: tuple[TaskResult, ...] = ()) -> None:
     """Write a concise summary suitable for GitHub step summaries and comments.
 
     ``json_path`` and ``html_path`` are the report files actually written or read (HTML only when written);
     ``directory`` is the run directory, by default the one holding ``json_path``."""
     if directory is None and json_path is not None:
         directory = Path(json_path).parent
-    summary = build_run_summary(report, json_path=json_path, html_path=html_path, directory=directory)
+    summary = build_run_summary(report, json_path=json_path, html_path=html_path, directory=directory,
+                                task_results=task_results)
     lines = _bounded(_md_lines(summary), _report_location(summary))
+    text = "\n".join(lines)
+    if task_results and len(text.encode("utf-8")) > STEP_SUMMARY_LIMIT_BYTES:
+        raise ValueError("Markdown summary too large. Supply fewer --task-result entries.")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines), encoding="utf-8")
+    path.write_text(text, encoding="utf-8")

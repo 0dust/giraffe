@@ -9,7 +9,7 @@ from giraffe.fixtures import score_response
 from giraffe.judging import aggregate_votes
 from giraffe.models import JudgeVote, RequestRecord, RequestSpec
 from giraffe.question_identity import GRADING_VERSIONS
-from giraffe.reporting import compare_baseline, comparison_summary
+from giraffe.reporting import compare_baseline, comparison_summary, load_level_sentences
 from tests.test_load_test_baseline import concurrent_report
 from tests.test_multi_user_reporting import user_report
 from tests.test_reporting import baseline_check, make_report
@@ -271,6 +271,14 @@ def test_load_acceptance_that_rests_on_changed_grading_is_not_established(curren
         assert row["reason_code"] == "grading_differs"
         assert "Answer grading rules differ between the runs" in row["reason"]
         assert "load" in _target(result)["summary"]
+        # Timing still compares, so the level is not reported as fully compared.
+        assert row["comparison"] == "partial"
+        assert any(sentence.startswith("Load levels partly compared")
+                   and "Answer grading rules differ between the runs" in sentence
+                   for sentence in load_level_sentences(_target(result)))
+        assert "could not be matched" not in _target(result)["load_test"]["reason"]
+    else:
+        assert row["comparison"] == "compared"
     assert _statuses(result, "latency_ms") == {"pass"}
 
 

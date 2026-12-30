@@ -301,6 +301,8 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
+        run.add_argument("--lmcache-events", type=local_state_file, metavar="JSONL",
+                         help="Check an existing LMCache MP event file before the run and read it after the run")
         run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
                          help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
         run.add_argument("--gpu-devices", metavar="DEVICES",
@@ -368,6 +370,9 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report = commands.add_parser("report", help="Print a saved or recovered run summary; optionally export HTML or CI artifacts",
                                  description="Print the verdict, request counts and check results for a saved or recovered run without sending model requests. Optionally export HTML or CI artifacts.")
     report.add_argument("run_dir", type=Path, metavar="RUN_DIR")
+    report.add_argument("--task-result", nargs=3, action="append", metavar=("TARGET", "TASK_ID", "OUTCOME"),
+                        help="Include a user-supplied pass, fail, error or timeout in the terminal and --summary-md "
+                             "only. Repeat per task. Runs no verifier and leaves the endpoint verdict unchanged.")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
@@ -400,7 +405,21 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     experiment.add_argument("--pair", required=True, action="append", nargs=3, type=pair_value,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
-    for command in (idle, score, recheck, experiment):
+    models = commands.add_parser(
+        "compare-models", help="Alternate two models over the same questions and pair their answer times",
+        description="Send the Answer correctness questions to a configuration's two targets in alternating order, "
+                    "one request at a time, and report the median time ratio and win count for each question. "
+                    "The first target is A and the second is B.",
+    )
+    models.add_argument("--config", required=True, type=Path,
+                        help="YAML/JSON run configuration with exactly two targets (- reads stdin)")
+    models.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                        help="Compare the questions in a local request-pack JSON, as run --request-pack would")
+    models.add_argument("--rounds", type=int, default=8, metavar="N",
+                        help="Pairs to run for each question, 1 to 100 (default: 8; fewer than 6 is inconclusive)")
+    models.add_argument("--preview", action="store_true",
+                        help="Show the request plan without resolving credentials or sending traffic")
+    for command in (idle, score, recheck, experiment, models):
         command.add_argument("--output-format", choices=["text", "json"], default="text",
                              help="Result format on stdout")
         command.add_argument("--json", action="store_const", const="json", dest="output_format",

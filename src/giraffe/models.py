@@ -2856,6 +2856,9 @@ class RequestRecord(PersistedModel):
     _budget_request_slot: int | None = PrivateAttr(default=None)
     _timeout_fixture: dict | None = PrivateAttr(default=None)
     _timing_started_monotonic: float | None = PrivateAttr(default=None)
+    # In-memory only: every model name in the reply. A gateway can name the served model in one stream event and the
+    # requested model in another, and observed_model keeps only the last.
+    _observed_models: set[str] = PrivateAttr(default_factory=set)
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)

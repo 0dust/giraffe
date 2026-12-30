@@ -207,6 +207,18 @@ LOAD_ACCEPTANCE_CHANGES: Final = (
     LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT,
     LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_BASELINE,
 )
+LOAD_LEVEL_COMPARED: Final = "compared"
+LOAD_LEVEL_PARTIAL: Final = "partial"
+LOAD_LEVEL_ACCEPTANCE_ONLY: Final = "acceptance_only"
+LOAD_LEVEL_EXCLUDED: Final = "excluded"
+LOAD_LEVEL_INSUFFICIENT: Final = "insufficient"
+LOAD_LEVEL_COMPARISONS: Final = (
+    LOAD_LEVEL_COMPARED,
+    LOAD_LEVEL_PARTIAL,
+    LOAD_LEVEL_ACCEPTANCE_ONLY,
+    LOAD_LEVEL_EXCLUDED,
+    LOAD_LEVEL_INSUFFICIENT,
+)
 
 
 # Request record: report.json requests[].status and evidence.jsonl (models.RequestRecord.status).
@@ -901,6 +913,7 @@ def describe() -> dict:
         "baseline_comparability": list(BASELINE_COMPARABILITY),
         "baseline_reason_codes": dict(BASELINE_REASON_CODES),
         "load_acceptance_changes": list(LOAD_ACCEPTANCE_CHANGES),
+        "load_level_comparisons": list(LOAD_LEVEL_COMPARISONS),
         "server_activities": list(SERVER_ACTIVITIES),
         "admission": {operation: list(blockers) for operation, blockers in ADMISSION_BLOCKERS.items()},
         "run_in_progress_states": sorted(RUN_IN_PROGRESS_STATES),
