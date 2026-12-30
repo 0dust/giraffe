@@ -16,6 +16,7 @@ from .analysis_wire import validate_experiment_side
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .evidence import _has_non_finite
+from .launch_settings import LAUNCH_FIELD, SETTING_FIELDS
 from .load_observations import WINDOW_TOLERANCE_MS, observe_load
 from .models import SHAPES, RunReport, load_shape_label
 from .performance import SPEC_DECODE_ROWS
@@ -54,16 +55,79 @@ def _target_observations(report, target):
     return _mapping(_mapping(report.observations.get("targets")).get(target))
 
 
+def _counter_coverage(row):
+    details = _mapping(row.get("details"))
+    observed, excluded = details.get("observed_intervals"), details.get("excluded_intervals")
+    if type(observed) is not int or observed <= 0 or type(excluded) is not int or excluded < 0:
+        return None
+    total = observed + excluded
+    for key, count in (("sample_count", observed), ("eligible_count", total)):
+        if key in row and (type(row[key]) is not int or row[key] != count):
+            return None
+    if "partial_coverage" in details and details["partial_coverage"] is not bool(excluded):
+        return None
+    return observed, total
+
+
+def _speculation_attribution(metrics):
+    # Only a common numeric interval count can be shared across the vLLM rows.
+    # Saved details and scheduler labels can contain private text.
+    coverage = set()
+    gauges = False
+    for key, row in metrics.items():
+        if _mapping(row).get("value") is None:
+            continue
+        if key.startswith("spec_decode_sglang_"):
+            gauges = True
+        else:
+            coverage.add(_counter_coverage(row))
+    notes = []
+    if coverage:
+        if len(coverage) == 1 and None not in coverage:
+            observed, total = coverage.pop()
+            partial = " (partial coverage)" if observed < total else ""
+            notes.append(f"vLLM counters cover {observed}/{total} telemetry intervals{partial}.")
+        else:
+            notes.append("vLLM counter coverage is unknown.")
+    if gauges:
+        notes.append("The latest SGLang scheduler gauges may reflect an earlier interval. "
+                     "Each series is separate and does not measure the run window.")
+    notes.append("Server-wide telemetry may include other traffic. "
+                 "It establishes neither request attribution nor speedup.")
+    return " ".join(notes)
+
+
 def _speculation(target_observations):
     telemetry = _mapping(target_observations.get("serving_telemetry"))
     measured = _mapping(telemetry.get("derived"))
     if any(metric not in measured for metric, _, _ in SPEC_DECODE_ROWS):
         measured = {**derive_server_metrics(telemetry), **measured}
+    metrics = {metric: measured.get(metric) for metric, _, _ in SPEC_DECODE_ROWS}
     return sanitize({
         "scope": "server-wide",
-        "attribution": "The counters cover telemetry intervals, which can include other requests.",
-        "metrics": {metric: measured.get(metric) for metric, _, _ in SPEC_DECODE_ROWS},
+        "attribution": _speculation_attribution(metrics),
+        "metrics": metrics,
     }, bounded=False)
+
+
+def _declares_speculation(deployment):
+    intended = _mapping(deployment).get("intended_change")
+    fields = intended if isinstance(intended, list) else [intended]
+    return (f"{LAUNCH_FIELD}.--speculative-config" in fields
+            or SETTING_FIELDS["--speculative-config"] in fields)
+
+
+def _speculation_warning(a, b):
+    missing = []
+    for label, side in (("A", a), ("B", b)):
+        metrics = _mapping(side["serving_telemetry"]).get("metrics", {})
+        if not any(_mapping(row).get("value") is not None for row in metrics.values()):
+            missing.append(label)
+    note = ("Matching workloads cannot establish that speculation ran or caused a difference. "
+            "Missing or zero counters do not prove it was off.")
+    if missing:
+        note += f" Speculation counter and gauge values are unavailable for {' and '.join(missing)}."
+    return note
 
 
 def _read_report(path: str) -> tuple[RunReport | None, str | None]:
@@ -415,6 +479,9 @@ def _compare_pair(order, a, b, target, point_id):
         warnings.append("Saved deployment evidence is invalid.")
         differences = deployment_diff(None, None)
     pair["deployment_differences"] = sanitize(differences, bounded=False)
+    if (_declares_speculation(deployment_a) or _declares_speculation(deployment_b)
+            or any(row["flag"] == "--speculative-config" for row in differences["launch_comparison"]["settings"])):
+        warnings.append(_speculation_warning(a_side, b_side))
     if differences["launch_comparison"]["status"] == "unverified":
         warnings.append("The declared launch setting change could not be verified.")
     if differences["confounded"]:

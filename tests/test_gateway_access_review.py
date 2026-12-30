@@ -287,7 +287,7 @@ def test_access_plan_attribution_limit_covers_target_scoped_compatibility(
         monkeypatch.setenv("READER_KEY", "reader-secret")
         raw = _mixed_access_attribution_config("tools")
         raw["targets"] = raw["targets"][:targets]
-        raw.update(max_requests=cap, tool_checks={"fixtures": [default_tool_fixture()], "conversations": [fixture()],
+        raw.update(max_requests=cap, test_options={"tools": {"samples": 1}}, tool_checks={"fixtures": [default_tool_fixture()], "conversations": [fixture()],
                                                 "modes": ["complete"]})
         cfg = RunConfig.model_validate(raw)
         immediate_spend_polls(monkeypatch, cfg)

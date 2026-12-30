@@ -178,6 +178,40 @@ stale sample, or ambiguous device blocks the whole run before any inference.
 The saved report records each device's source, sample time, measured MiB,
 limit and outcome under `observations.targets.<name>.starting_gpu_memory`.
 
+### Check where the model was loaded
+
+A server can keep answering after an update while running the model on CPU. Declare where
+you expect the model, and the run fails if the server reports something else.
+
+```sh
+giraffe run --url http://localhost:11434/v1 --model llama3.2 \
+  --runtime-discovery ollama --expected-placement gpu
+```
+
+`gpu` needs the entire model on GPU, `partial` needs any amount on GPU (full GPU also
+passes) and `cpu` needs CPU only. Leave it unset to disable the check (the default).
+Only Ollama (`ollama`) and llama.cpp's router started with `--models-memory-margin`
+(`llamacpp`) report placement. llama.cpp normally keeps some weights in host memory, so use
+`partial` there. With another server the result is inconclusive.
+
+In the local UI, expand **Expected model placement** under the connection settings. The UI
+fields and CLI flags edit the first target. Configure other targets in YAML or JSON.
+
+```yaml
+config_version: 2
+targets:
+  - name: local
+    url: http://localhost:11434/v1
+    model: llama3.2
+    deployment:
+      discovery: ollama
+      expected_placement: gpu
+```
+
+A mismatch exits 1. A placement that cannot be verified is inconclusive and exits 2 with
+the default `--fail-on`. A mismatch does not establish its cause. See
+[expected placement](workloads.md#expected-placement) for the rules and limits.
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
@@ -195,9 +229,23 @@ request_options:
 Models and servers differ: GPT-OSS takes `low`, `medium` or `high`; on Ollama,
 `none` falls back to `low` and still reasons. For models with on/off thinking, such
 as Qwen3, Ollama's `none` turns reasoning off. Ollama ignores `chat_template_kwargs`.
-A server may ignore a field it does not support, so check the reasoning output in
-the request evidence. When a server rejects a field, the preflight warning can point
-to `request_options` and the serving check reports the HTTP error. See
+A server may ignore a field it does not support. When a request sends
+`reasoning_effort: none` or `chat_template_kwargs: {enable_thinking: false}`, its
+request evidence shows that setting beside what the reply contained. It flags a
+mismatch if the reply still has reasoning, in a separate field or in inline reasoning
+tags. This does not change the answer score. The result is **Unverified** for
+`reasoning_effort: "off"`, `think: false`, `enable_thinking: false`,
+`thinking: {type: disabled}`, `chat_template_kwargs` with `thinking: false` or
+`reasoning_effort: none`, and `reasoning` with `effort: none`,
+`reasoning_effort: none`, `enabled: false` or `enable: false`. It is also
+**Unverified** when the request has any other reasoning or thinking setting, such as a
+token budget, `include_reasoning` or an empty `reasoning: {}`, and for replies that did
+not complete with an answer or only report reasoning tokens.
+Requests without one of these settings show no result. `report.json` keeps it in
+`requests[].reasoning_off` with every retention setting.
+
+When a server rejects a field, the preflight warning can point to `request_options`
+and the serving check reports the HTTP error. See
 [`examples/reasoning.yaml`](https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml).
 
 The optional context check verifies recall at 80% of the full declared window.
@@ -366,6 +414,47 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+### Include results from your own task verifier
+
+If an agent wrote a patch, run your tests separately in an environment you
+trust. Then add the outcome to the saved run's terminal summary. Use
+`--summary-md` to keep a report with both endpoint checks and task results.
+
+```sh
+giraffe report runs/before \
+  --task-result local 'tests/test_patch.py::test_patch[t0]' pass \
+  --task-result local update-index timeout \
+  --summary-md results/combined.md
+```
+
+Repeat `--task-result TARGET TASK_ID OUTCOME` once per task and target.
+Use the exact target name from the run (`local` for `giraffe run --url`).
+Use a public task ID of 1–256 printable characters without leading or
+trailing spaces. Quote names that contain spaces or shell characters such
+as brackets. Avoid option-like names such as `-prod` for targets and tasks.
+Parameter values in pytest names can include private data. Use a short
+public label instead if needed. Keep secrets and logs out of command arguments.
+An error naming `--task-result #2` refers to the second occurrence of the flag.
+
+| Outcome | Result shown |
+| --- | --- |
+| `pass` | Passed |
+| `fail` | Failed |
+| `error` | Inconclusive (verifier error) |
+| `timeout` | Inconclusive (verifier timeout) |
+
+Use `fail` only when the verifier established a task failure. For example,
+if pytest collected no tests or its setup broke, use `error`. A nonzero
+[pytest exit code](https://docs.pytest.org/en/stable/reference/exit-codes.html)
+alone cannot establish that the patch failed.
+
+Giraffe runs no verifier or agent code and reads no task files. It trusts
+you to check the verifier and match its outcome to the right run, target
+and task. The combined Markdown file keeps the results. Giraffe leaves
+`report.json`, the endpoint verdict and the exit policy unchanged. HTML and
+JUnit omit task results. Supply the outcomes again on later invocations,
+including when replacing a combined Markdown file.
+
 ### Response warnings
 
 If the run summary shows response warnings, select **Show flagged requests**
@@ -399,7 +488,7 @@ one the UI's **Run again** uses. The targets (endpoint, model and key) come from
 run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
 `--checks` replaces the checks:
 
-`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--expected-placement`, `--runtime-discovery`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
 
 ```sh
 giraffe run --from runs/before
@@ -411,7 +500,9 @@ giraffe run --from backups/before.json
 its report was saved), or the report file it is given, and validates it like `--config`. It cannot be combined with `--config` or
 `--manifest`.
 Saved configurations keep API keys as environment-variable names, so define those
-variables first. The new run always gets its own output directory. In `report.html`,
+variables first. They do not keep [images](workloads.md#images-in-saved-questions), so a run
+whose request pack includes images also needs `--request-pack FILE` with the original questions.
+Custom fixtures are read again from their file. The new run always gets its own output directory. In `report.html`,
 **Choose checks for next run** builds this command for the checks you pick, and offers
 a portable command for people without the run folder.
 
@@ -489,7 +580,8 @@ giraffe run --config examples/local.yaml --baseline "Before upgrade"
 ```
 
 `compare` reads the two saved reports and prints each run's acceptance verdict,
-the comparison verdict, and its reason. It sends no model requests and leaves
+the comparison verdict, its reason, and an [established improvement](#established-improvements)
+if there is one. It sends no model requests and leaves
 both reports untouched. Use `--output-format json` for the evidence summary.
 Its exit code is 0 for a passing comparison, 1 for a regression, 2 for an
 inconclusive comparison and 4 for invalid input.
@@ -514,6 +606,66 @@ generation checks, changing grading limits does not invalidate measured baseline
 comparisons. Sampling requirements must still match. Other workloads retain their
 limit identity checks because limits can change executed traffic or capacity acceptance.
 
+### Run saved checks when the served model changes
+
+Run Giraffe as the last step of your local model switch. This works even when
+the API name stays the same. A timed `cron` or `launchd` job would send requests
+on unchanged deployments and could miss a revision between runs.
+
+Polling [`/v1/models`](https://developers.openai.com/api/reference/resources/models)
+can't reliably detect a swap. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+can keep the same API name across revisions with `--alias`.
+[vLLM](https://docs.vllm.ai/en/stable/configuration/engine_args/) and
+[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments)
+can do the same with `--served-model-name`. Ollama exposes digests for
+[installed models](https://docs.ollama.com/api/tags) and
+[loaded models](https://docs.ollama.com/api/ps), but installing a model doesn't
+tell you when your endpoint starts serving it.
+
+In a private working directory, save your checks as `checks.yaml` (start from
+[an example](../examples/local.yaml)). Use a stable endpoint and model ID and
+omit deployment metadata specific to the old revision. Run once on the known
+good model and confirm it passes before using the result as your reference.
+
+```sh
+giraffe run --config checks.yaml --output ./reference
+```
+
+Save this script as `switch-checked.sh` in the same directory.
+
+```sh
+#!/bin/sh
+if [ -z "${1:-}" ] || ! "$@"; then
+  echo 'Missing or failed model switch. Giraffe did not run.' >&2
+  exit 5
+fi
+giraffe run --from ./reference --baseline ./reference
+```
+
+From that directory, wrap your usual switch command and its arguments. Replace
+`./switch-and-wait v2` with your own command that exits successfully only when
+the intended revision is serving. Keep credentials in the environment.
+
+```sh
+sh switch-checked.sh ./switch-and-wait v2
+```
+
+The script reserves exit code `5` for a missing or failed switch command.
+In that case Giraffe never runs. After a successful switch, the script runs
+the checks and returns [Giraffe's exit code](#results-and-stopping), even if
+nothing changed. The script misses changes made elsewhere. Wait for the checks
+to finish before switching again.
+
+`--from` reuses the saved configuration and `--baseline` compares against the
+original measurements. Each completed run writes a new report under `runs/`.
+A failure can come from an absolute limit or a regression. Check **Baseline
+comparison** in the report for the verdict and any reasons a comparison was
+inconclusive.
+
+If the API model ID changes, update `checks.yaml` and repeat the setup in a
+fresh directory. The saved configuration still requests the old ID, and
+Giraffe treats different model IDs as incompatible for comparison.
+
 ### Read a before/after comparison
 
 The **Baseline comparison** panel shows all measurements by default: baseline,
@@ -524,9 +676,80 @@ correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
 
+#### Established improvements
+
+A measurement is marked **Improvement detected** when its whole 95% interval is better
+than the baseline by at least the regression threshold. This is the regression rule in
+the other direction, so fewer than `limits.min_samples` responses, noisy results and
+measurements with warnings never qualify.
+
+These measurements can qualify: correct answers, valid responses, request errors,
+response time, first output, longest pause, output rate and generation pace. Three
+results never do:
+
+- **Cached and uncached groups.** Each run chooses its own cached prompts, so a faster
+  group may only hold different requests.
+- **Newly accepted load levels.** A level can pass because fewer answers were scored or
+  more requests were sent. It keeps its **Newly accepted** label.
+- **Load sent on a schedule** (constant, Poisson or burst arrivals). Giraffe compares
+  only whether each level is accepted, not its response times or correct answers. At a
+  maintained concurrency, those measurements are compared and can qualify.
+
+A gain must also not depend on which requests were measured, because two runs may
+measure different ones. Giraffe repeats the comparison on the work both runs set out to
+do. Each run needs at least `limits.min_samples` measured requests there, and the gain
+must still qualify when every request that timed out, went unscored or was never sent
+counts against it: as the best result in the baseline and the worst in the current run.
+A threshold of zero still needs a gain.
+
+Work that both runs set out to do includes every request scheduled for a user in the
+multi-user check, and every turn of a conversation that both runs started, whatever
+stopped them. Traffic that repeats until its time is up, such as maintained concurrency,
+has no planned number, and a slower server reaches less of it. There Giraffe compares
+only as many requests, in sending order, as both runs sent. Work that neither run
+reached and questions that neither run measured are left out, except scheduled requests,
+which always count.
+
+A few lost requests rarely hide a real gain in a median, but can hide one in a p95. The
+result is saved with the comparison, so comparisons saved by earlier versions show no
+improvement. Compare the runs again to check them.
+
+The summary names one improvement, choosing correct answers first, then response
+time, then first output, and says whether other measurements also improved. If
+correct answers, valid responses or request errors got worse in the same traffic,
+and that change is a regression or inconclusive, the summary names it next to the improvement.
+
+An improvement never changes the comparison verdict or exit code. It compares the
+responses in these two runs, does not show that the gain will repeat, and does not
+pick a better configuration. Request throughput is not compared because it has no
+per-response samples to estimate variation from.
+
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.
+
+**Load levels** next to the verdict lists which levels were compared, which were
+not, and why. A level is not compared when the two runs sent different prompts,
+output caps, inputs or stream options, when its request records are incomplete,
+or when only one run sent requests at it. A request mix that shifted by more than
+10 percentage points also prevents comparison, unless both runs accepted the level.
+This applies to built-in mixed traffic too, where a few requests per level can
+shift the mix.
+
+A level that failed input calibration sends no requests but is still judged not
+accepted. If the other run accepted it, the level is listed as compared on
+acceptance only: losing it fails the comparison, and gaining it can pass.
+
+If the baseline sent requests at any other level that cannot be matched, the
+comparison is inconclusive (exit code 2), even when the remaining levels show no
+regression. A regression at any of those still fails. A level that only the current run
+measured is listed and does not change the verdict.
+
+A slower server sends fewer saved prompts in a timed window, so a slowdown can
+itself leave a level unmatched. Use longer load windows or fewer saved prompts so
+that every level sends all of them in similar shares. Short-answer comparison
+(interference) levels are named in the comparison's reasons instead. Changing the
+load settings between the runs blocks the whole comparison.
 
 Each target's **Deployment** section in the Runs UI and `giraffe run --baseline`
 shows host-wide RAM and swap used for the baseline and current runs. The

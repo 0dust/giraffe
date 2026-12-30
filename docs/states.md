@@ -86,6 +86,12 @@ follow-up uses `followup_failed` with the simulated user ID. Measurement-only
 runs use `missing_acceptance_limit`. Missing acceptance evidence uses
 `multi_user_evidence_incomplete`.
 
+Expected placement (`placement`, present only when a target sets
+`deployment.expected_placement`) uses `placement_mismatch` with `expected` and `observed`
+when the runtime reports another placement. It uses `placement_unverified` with `expected`
+and a `cause` when no verdict is possible: `not_observed`, `replicas_unresolved`,
+`identity_mismatch` or `split_not_conclusive`.
+
 Load reports the reason for the leading cause of its verdict first, then the
 remaining causes shown under Details. Reasons with identical codes and parameters
 appear once. A blocked condition can lead with `context_exceeded` and the known
@@ -130,10 +136,10 @@ of regression `status` or absolute acceptance.
 
 A target is `not_comparable` if any `reason_details[].code` maps to that verdict;
 otherwise it is `unknown` if any code maps to unknown, and `comparable` with no
-reasons. A target with a Load acceptance point whose `acceptance_change` is
-`work_changed` is also `not_comparable` (or `unknown` when that point's reason is
-missing dispatched request metadata), even though such points add no
-`reasons` entry; read `load_test.points[]` for the affected levels.
+reasons. A Load acceptance point whose `acceptance_change` is `work_changed` also
+bounds the target verdict, even though such points add no `reasons` entry. Its own
+`load_test.points[].comparability` is `not_comparable` when both runs record different
+work and `unknown` when request evidence is missing.
 Most codes ending in `_differs` require evidence recorded on both sides. When one
 run lacks or has invalid evidence, the matching `_unknown`, `_missing` or
 `_incomplete` code names that run in `side` based on the saved manifests before
@@ -145,11 +151,18 @@ When several items (turns, users, requests, recovery phases) are compared, a
 difference confirmed on both runs for any item wins over missing evidence on
 another: the code is `_differs`. Only with no confirmed difference does missing
 evidence give the `_unknown` or `_incomplete` code.
-Limitation: some delivery, fairness and load-point comparisons inherited from the
-comparison logic do not yet separate missing per-request evidence (request hash,
-recorded stream flags, output tokens) from changed work; there the verdict is
-`not_comparable`, matching the existing "differs" reason text. Tracked in
-[issue #244](https://github.com/0dust/giraffe/issues/244).
+Missing per-request evidence, such as a request hash, stream flags or token counts,
+never counts as changed work. Some `reasons` text covers both cases ("differs or lacks
+evidence"); the code tells them apart.
+Noisy-neighbor exposure is compared per logical short request (the same prompt and
+settings). If any repeat of that work lacks evidence in either run, a changed exposure
+there is `user_delivery_incomplete`. Work with complete evidence in both runs can still
+confirm a difference, for example when it was exposed in only one of them. Changed
+proportions between requests stay incomplete while any request lacks evidence. A run left
+with no matched short request that overlapped heavy work is always incomplete, because a
+run that stopped early or lost its control requests looks the same. A baseline
+saved before runs recorded these gaps (`unresolved_probe_request_ids`) cannot confirm a
+difference.
 The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
@@ -161,8 +174,8 @@ not participate. `comparable` can coexist with an `inconclusive` comparison
 `side: "baseline"`; setting and field names use `key`.
 Unrecorded reasons retain the `comparison_unavailable` fallback and log a warning
 in production; strict test mode raises, so new reason paths must declare a code.
-`giraffe describe` exposes `baseline_comparability`, `baseline_reason_codes`, and
-`load_acceptance_changes` in its `states` block.
+`giraffe describe` exposes `baseline_comparability`, `baseline_reason_codes`,
+`load_acceptance_changes` and `load_level_comparisons` in its `states` block.
 
 | Code | Verdict | Meaning |
 | --- | --- | --- |
@@ -202,12 +215,12 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
 | `gateway_access_transport_differs` | `not_comparable` | Gateway access transport settings differ. |
 | `gateway_access_workload_version_differs` | `not_comparable` | Gateway access workload versions differ. |
-| `user_delivery_differs` | `not_comparable` | Per-user work differs or cannot be matched. |
+| `user_delivery_differs` | `not_comparable` | Per-user work differs. |
 | `user_delivery_zero_baseline` | `unknown` | Zero baseline delivery prevents relative comparison. |
 | `user_slots_differs` | `not_comparable` | Changed available slots constrained scheduled offers. |
 | `load_work_excluded` | `not_comparable` | Load work cannot be compared. |
 | `scale_down_unsupported` | `not_comparable` | Separate scale-down events cannot be compared. |
-| `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs or lacks evidence. |
+| `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs. |
 
 ### Load acceptance changes
 
@@ -219,7 +232,7 @@ These preserve the existing acceptance comparison independently of comparability
 | `not_established` | Acceptance is not established. |
 | `not_tested_in_current` | Level was not tested in the current run. |
 | `not_tested_in_baseline` | Level was not tested in the baseline. |
-| `work_changed` | Work changed; acceptance change is not attributable. |
+| `work_changed` | Work changed or cannot be matched; acceptance change is not attributable. `comparability` tells which. |
 | `unchanged_accepted` | Tested load remains accepted. |
 | `unchanged_not_accepted` | Tested load remains not accepted. |
 | `lost` | Previously accepted tested load now fails. |
@@ -227,6 +240,25 @@ These preserve the existing acceptance comparison independently of comparability
 | `accepted_baseline_not_established` | Accepted now; baseline acceptance was not established. |
 | `not_established_in_current` | Preservation is unverified in the current run. |
 | `not_established_in_baseline` | Baseline acceptance was not established. |
+
+`baseline.targets[].load_test.points[].comparison` says whether the comparison
+verdict covers the level. When the two runs' requests do not match, `unmatched`
+gives the reason. An unmatched level that the baseline sent requests at makes the
+comparison inconclusive unless a regression was found. `comparability`
+reflects only `work_changed` levels, so read `comparison` for a level that one run
+did not send or whose request mix shifted.
+
+| Value | Meaning |
+| --- | --- |
+| `compared` | Requests match, and acceptance or at least one metric was compared. |
+| `partial` | Requests do not match, but at least one metric was still compared. |
+| `acceptance_only` | Only one run sent requests, but whether each run accepted the level was still compared. |
+| `excluded` | Requests do not match, and nothing was compared. |
+| `insufficient` | Requests match, but there is too little evidence to conclude. |
+
+`comparison_summary.load_levels` holds the same coverage as sentences. The CLI,
+run page, HTML export and JUnit show them unchanged. `giraffe compare --output-format
+json` returns them as `comparison.load_levels`.
 
 ## Gateway policy qualification
 
@@ -770,6 +802,9 @@ The Prompt processing speed check records the state in
 **Exact repeat** describe planned traffic. **Cold** and **Cache hit** require
 supporting reuse counts. The condition's `excluded` counts explain gaps in
 measured rates.
+
+On vLLM, `metrics.prefill.lengths[].server_wide.state` uses the same two values
+for the server-wide rate, and `server_wide.reason` explains why it is unavailable.
 
 | Value | Meaning |
 | --- | --- |

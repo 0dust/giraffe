@@ -509,7 +509,7 @@ async def test_run_saves_one_placement_per_run(monkeypatch, tmp_path):
 
 
 
-def _virtual_run(monkeypatch, discovery, respond, *, endpoint_kwargs=None, **extra):
+def _virtual_run(monkeypatch, discovery, respond, *, endpoint_kwargs=None, declared=None, **extra):
     """Run the suite on virtual time against a SimEndpoint.
 
     ``respond(request, endpoint)`` answers discovery GETs; returns the report and the placement calls.
@@ -534,7 +534,7 @@ def _virtual_run(monkeypatch, discovery, respond, *, endpoint_kwargs=None, **ext
             live["endpoint"] = endpoint
             cfg = RunConfig.model_validate({
                 "targets": [{"name": "local", "url": endpoint.url, "model": "fake-model",
-                             "deployment": {"discovery": discovery}}],
+                             "deployment": {"discovery": discovery, **(declared or {})}}],
                 "checks": ["correctness"], "concurrency": 2, "samples": 2, "context_limit": 2048,
                 "max_output_tokens": 128, "max_requests": 150, "request_timeout_seconds": 3,
                 "limits": {"min_samples": 2}, **extra})

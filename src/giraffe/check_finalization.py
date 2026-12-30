@@ -8,7 +8,7 @@ from . import reason_codes as rc, states
 from .check_verdicts import server_stop_only
 from .first_answer import (REASSESSMENT_KEY, REASSESSMENT_VERSION, first_answer_assessment_reason,
                            first_answer_inputs, first_answer_records, passing_blocker)
-from .models import INTERNAL_CHECK_NAMES, CheckResult, Reason, RequestRecord, RunConfig
+from .models import CheckResult, Reason, RequestRecord, RunConfig, planned_results
 from .request_outcome import preparation_failure_reason
 
 if TYPE_CHECKING:
@@ -17,9 +17,10 @@ if TYPE_CHECKING:
 
 def blocked_before_checks(config: RunConfig, summary: str) -> list[CheckResult]:
     """A suite prerequisite applies to every selected check, including optional checks."""
-    checks = [CheckResult(id=check, title=INTERNAL_CHECK_NAMES[check], target=target.name, required=True,
+    checks = [CheckResult(id=check, title=title, target=target.name, required=True,
                           status="blocked", summary=summary, reasons=[rc.reason("run_blocked_before_check")])
-              for target in config.targets for check in config.checks]
+              for target in config.targets
+              for check, title in planned_results(config.checks, target.deployment.expected_placement).items()]
     for check in checks:
         rc.check_reasons(check, labelled=True)
     return checks

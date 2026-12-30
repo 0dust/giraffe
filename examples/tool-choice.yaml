@@ -6,7 +6,8 @@ targets:
 checks:
 - tools
 stream: true
-max_requests: 8
+samples: 3
+max_requests: 24
 request_timeout_seconds: 30
 max_output_tokens: 128
 retention: failures

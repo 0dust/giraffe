@@ -3,9 +3,11 @@
 import math
 
 from .deployment import fixture_hash
+from .display_format import quantity
 from .fixtures import FIXTURE_VERSION
 from .load_test import admission_limit, point_shapes, test_points
-from .models import RunConfig
+from .message_content import without_pack_images
+from .models import SavedConfig
 
 
 def workload_keys(config):
@@ -13,7 +15,8 @@ def workload_keys(config):
         return {}
     shared = fixture_hash({"version": 3, "fixtures": FIXTURE_VERSION, "proxy": config.proxy,
         "request_source": config.request_source,
-        "request_pack": config.request_pack.model_dump(mode="json") if config.request_source == "request_pack" and config.request_pack else None,
+        "request_pack": without_pack_images({"request_pack": config.request_pack.model_dump(mode="json")})["request_pack"]
+                        if config.request_source == "request_pack" and config.request_pack else None,
         "request_options": config.request_options, "stream": config.stream,
         "max_output_tokens": config.max_output_tokens, "request_timeout_seconds": float(config.request_timeout_seconds),
         "context_limit": config.context_limit, "concurrency": config.concurrency,
@@ -38,7 +41,7 @@ def workload_keys(config):
 
 
 def measurements(report, target_name):
-    config = RunConfig.model_validate(report.manifest.get("config", {}))
+    config = SavedConfig.model_validate(report.manifest.get("config", {}))
     if "load" not in config.checks or config.restart_target:
         return []
     keys = workload_keys(config)
@@ -112,7 +115,7 @@ def guidance(config, observations):
             latencies = {entry["shape"]: entry["completion_p95_ms"] for entry in cohort}
             trial = point["rate"] / 2 if dropped else None
             correctness = f"{correct}/{scored} scored answers correct" if scored else "correctness unknown"
-            latency_text = ", ".join(f"{shape}: {value:g} ms" if value is not None else f"{shape}: unknown"
+            latency_text = ", ".join(f"{shape}: {quantity(value, 'ms')}" if value is not None else f"{shape}: unknown"
                                      for shape, value in latencies.items())
             message = (f"{target.name}, {point['workload']} at {point['rate']:g} requests/s: run {latest['run_id']} "
                 f"({latest['finished_at']}) sent {sent}/{scheduled}; {dropped} not sent "

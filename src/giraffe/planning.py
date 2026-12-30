@@ -29,7 +29,7 @@ from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
-from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
+from giraffe.tool_checks import tool_cases
 
 
 def _target_count(row, target):
@@ -855,11 +855,11 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                     specs.append(spec("x" * history_chars, "prefix", "prefix", max_tokens=options.max_output_tokens))
             if name == "tools" and has_observations and not (config.tool_checks and config.tool_checks.conversations):
                 from giraffe.models import RequestSpec
-                specs = [RequestSpec(fixture_id=fixture.fixture_id, scenario="tools", check_ids=["tools"],
-                            messages=[message.model_dump() for message in fixture.messages],
-                            input_chars=sum(len(message.content) for message in fixture.messages),
-                            max_tokens=options.max_output_tokens, stream=mode == "stream")
-                         for fixture in resolved_tool_fixtures(config) for mode in resolved_tool_modes(config)]
+                specs = [RequestSpec(fixture_id=case.fixture.fixture_id, scenario="tools", check_ids=["tools"],
+                            messages=[message.model_dump() for message in case.fixture.messages],
+                            input_chars=sum(len(message.content) for message in case.fixture.messages),
+                            max_tokens=options.max_output_tokens, stream=case.mode == "stream")
+                         for case in tool_cases(config) if case.kind == "response"]
             if count is None:
                 if name == "context":
                     specs = []
@@ -1420,10 +1420,13 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                     f"{settings.max_tokens}-token output cap may exceed the {target.name} server's {window['value']:,}-token "
                     "context window. Giraffe skips a length only if its prepared prompt plus the output cap exceeds the window.")
 
+    # Only previews need file warnings. Counting requests must not reopen the fixture file.
+    if include_saved_warnings:
+        warnings.extend(image_warnings(config))
+
     load_plan = load_time_plan(config.load_test) if "load" in selected else {}
     load_warnings = []
     if load_plan:
-        # Only previews need file warnings. Counting requests must not reopen the fixture file.
         if include_saved_warnings:
             load_plan["saved_shape_warnings"] = saved_shape_warnings(config)
             load_warnings.extend({"fields": [], "msg": warning}
@@ -1535,12 +1538,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         else:
             add("consistency", count, f"At least {settings.repetitions} repeats of {settings.prompts_per_shape} distinct prompts per shape and level, rounded up to full load groups, including sequential controls once.")
     if "tools" in selected:
-        fixtures = resolved_tool_fixtures(config)
-        count = (len(fixtures) + sum(fixture.choice is None for fixture in fixtures)
-                 * config.forced_tool_diagnostic) * len(resolved_tool_modes(config))
         conversations = config.tool_checks.conversations if config.tool_checks else []
-        count += sum(len(fixture.steps) + 1 for fixture in conversations) * len(resolved_tool_modes(config))
-        add("tools", count, "Tool fixtures in each selected mode. Conversation counts are upper bounds: expected calls plus one final answer; invalid or repeated calls stop a conversation early. No tools execute.",
+        attempts = config.effective_check("tools")["samples"]
+        add("tools", sum(case.planned for case in tool_cases(config)),
+            f"Each tool fixture in each selected mode, attempted {attempts} time{'' if attempts == 1 else 's'}; the forced diagnostic runs once. "
+            "A case whose first attempt ends in a request error is not repeated. Conversation counts are upper bounds: expected calls plus one final answer; invalid or repeated calls stop a conversation early. No tools execute.",
             source="configured tool fixtures" if config.tool_checks and (config.tool_checks.fixtures or conversations) else "generated examples",
             kind="bounded" if conversations else "exact")
 
@@ -1807,6 +1809,30 @@ def count_plan(config: RunConfig | ConfigDraft, *,
             "conservative_requests_per_target": state["estimated_total"],
             "adaptive_estimates": state["adaptive_estimates"],
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
+
+
+def image_warnings(config: RunConfig | ConfigDraft) -> list[str]:
+    """Say how many saved questions send images, and what their unknown size means for the plan."""
+    from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
+    from giraffe.question_stack import question_images
+
+    if active_pack(config):
+        count = sum(question_images(case.messages) > 0 for case in config.request_pack.cases)
+    elif custom_fixtures_used(config):
+        try:
+            count = sum(question_images(spec.messages) > 0 for spec in load_custom_fixtures(config.custom_fixtures))
+        except (OSError, ValueError):
+            return []  # The run reports a missing or invalid file itself.
+    else:
+        return []
+    if not count:
+        return []
+    message = (f"{count} saved question{'' if count == 1 else 's'} include{'s' if count == 1 else ''} images. "
+               "Prompt sizes and time estimates count text only; the server reports image tokens after a request.")
+    if "load" in config.checks or "multi_user" in config.checks:
+        message += (" Load traffic sends image questions only when no question of known size fits the input length. "
+                    "To load-test images, use a file with only image questions.")
+    return [message]
 
 
 def request_plan(config: RunConfig | ConfigDraft, *,
