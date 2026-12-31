@@ -93,6 +93,7 @@ from .message_content import image_data, without_quoted_images
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
+    DEFAULT_KNEE_CAP,
     SHARED_BASELINE_EXCLUDED_WORKLOADS,
     CheckResult,
     Reason,
@@ -213,6 +214,13 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     for name in ("gateway_access", "gateway_policy", "scale_down"):
         if name in config.checks:
             versions[name] = WORKLOAD_VERSIONS[name]
+    if "knee" in config.checks:
+        versions["knee"] = WORKLOAD_VERSIONS["knee"]
+        workload_settings["knee"] = {"cap": config.knee_cap, "min_samples": config.limits.min_samples}
+        if config.request_source == "request_pack":
+            from .knee import requests
+            workload_settings["knee"]["requests_sha256"] = fixture_hash(
+                [spec.model_dump(mode="json") for spec in requests(config, [])])
     if "load" in config.checks:
         versions["load_test"] = WORKLOAD_VERSIONS["load_test"]
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs:
@@ -346,6 +354,10 @@ class _Run:
         if _serving_failure(record, scenario) and not readiness and not intentional and not budget_only:
             if record.http_status != 429:
                 self.errors += 1
+            # A budget or delayed dispatch can leave this probe running alone
+            # even when other requests in its discovery window overlapped.
+            if scenario == "knee" and record.http_status in {429, 503} and record.overlap > 1:
+                return
             checks = [name for name in ("access", "serving", "first_output") if name in self.config.checks]
             record.check_ids = list(dict.fromkeys([*record.check_ids, *checks]))
 
@@ -362,7 +374,18 @@ class _Run:
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
-        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.knee_specs: list[RequestSpec] = []
+        self.knee_progress = {}
+        self.knee_results = {}
+        if "knee" in config.checks:
+            from .knee import requests
+
+            self.knee_specs = requests(config, self.load_custom_specs)
+            # Even when more targets overlap than the default cap permits,
+            # only this workload shares the implicit limit.
+            self.knee_slots = asyncio.Semaphore(config.concurrency or DEFAULT_KNEE_CAP)
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs, *self.knee_specs)
+                     if question_images(spec.messages)]
         self.images = image_data(message for spec in questions for message in spec.messages)
         for spec in questions:
             spec.prepare_images()
@@ -664,6 +687,8 @@ class _Run:
                 boundaries.append({"event": event, "phase": scenario,
                                    "elapsed_seconds": clock.monotonic()-self.start})
         if self.progress:
+            if target in self.knee_progress:
+                extra["knee"] = self.knee_progress[target]
             self.progress({"event": event, "target": target, "scenario": scenario,
                            "completed": len(self.records),
                            "request_counts": self.request_counts(saved_counts=self.saved_counts),
@@ -1793,14 +1818,14 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             else:
                 check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and check.id not in {"load", "recovery"} and (
+        if (interrupted or stopped_short_of_samples) and check.id not in {"load", "recovery", "knee"} and (
                 stop_kind == states.STOP_KIND_REQUEST_BUDGET or target.name in run.budget_refused_targets):
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget
             check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_DURATION and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_DURATION and check.id not in {"load", "recovery", "knee"}:
             if check.id != "gateway_attribution" or check.metrics.get("reason_code") != "time_limited":
                 check.finding_summary = "Run deadline reached before this check finished."
             check.remediation = _deadline_remediation(run.config)
@@ -1813,7 +1838,7 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             check.summary = (check.finding_summary + " Inspect the failed requests, fix the error cause, "
                              "then rerun the unfinished checks.")
             check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
-        elif check.id != "load":
+        elif check.id not in {"load", "knee"}:
             # Section labels describe measured evidence. Guidance uses the verdict's own cause.
             check.summary = prefix + _verdict_summary(check, config, records, budget, remedy_engine(run, target)) + copy_note
         if disconnected:

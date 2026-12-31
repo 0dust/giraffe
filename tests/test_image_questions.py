@@ -284,6 +284,22 @@ def test_an_answer_that_quotes_the_image_is_saved_without_it(tmp_path, stream):
 
 
 @pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("source", ["pack", "fixtures"])
+def test_knee_sends_images_without_scoring_or_saving_echoed_data(tmp_path, capsys, source):
+    output = tmp_path / "run"
+    with server(f"apple {data_url()}") as (url, bodies):
+        config = write_config(tmp_path, url, source, checks=["knee"], max_requests=4, retention="all")
+        main(["run", "--config", config, "--output", str(output)])
+    assert_no_image_data(output)
+    assert CANARY not in "".join(capsys.readouterr())
+    records = [record for record in load_report(output).requests if record.scenario == "knee"]
+    assert records and sum(json.loads(body)["messages"] == MESSAGES for body in bodies) == len(records)
+    for record in records:
+        assert record.check_ids == ["knee"] and record.evaluation.scorer == "none"
+        assert unmarked(record.output) == "apple data:image/png;base64,[image data omitted]"
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
 @pytest.mark.parametrize("retention", ["all", "none"])
 @pytest.mark.parametrize("fault", ["batch error", "swapped answer", "repeated answer"])
 def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, retention):
@@ -426,6 +442,17 @@ def test_preparing_questions_is_not_part_of_the_measured_run(tmp_path, monkeypat
     now[0] += 0.0625
     run.timing_health.sample(now[0])
     assert run.timing_health.samples == 1 and run.timing_health.delayed_samples == 0
+
+
+def test_knee_prepares_image_copies_without_enabling_pack_judges(monkeypatch):
+    from giraffe import runner
+
+    config = pack_config([case(scorer="judge", rubric="Names the fruit.")], checks=["knee"])
+    run = runner._Run(config, None, None)
+    assert not run.pack_specs and not run.judging_pending
+    spec, = run.knee_specs
+    monkeypatch.setattr("giraffe.models.without_images", lambda *_: pytest.fail("rehashing during discovery"))
+    assert spec.model_copy().messages_without_images == without_images(MESSAGES)
 
 
 def test_every_part_of_an_image_is_found():
@@ -988,6 +1015,8 @@ def test_the_omitted_form_loads_only_where_nothing_is_sent(tmp_path):
     assert without_images(omitted) == omitted
     with pytest.raises(ValidationError, match="does not keep image data"):
         pack_config([case(omitted)])
+    with pytest.raises(ValidationError, match="does not keep image data"):
+        pack_config([case(omitted)], checks=["knee"])
     for model in (SavedConfig, ConfigDraft):
         assert pack_config([case(omitted)], model=model).request_pack.images_omitted
     assert pack_config([case(omitted)], checks=["access"]).request_pack.images_omitted
@@ -1033,9 +1062,9 @@ def test_text_question_identity_is_unchanged():
 # --- Preview, plan and Load ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("source", ["pack", "fixtures"])
-def test_validate_and_preview_say_an_image_is_included(tmp_path, capsys, source):
-    config = write_config(tmp_path, "http://127.0.0.1:9", source)
+@pytest.mark.parametrize(("source", "check"), [("pack", "correctness"), ("fixtures", "correctness"), ("pack", "knee")])
+def test_validate_and_preview_say_an_image_is_included(tmp_path, capsys, source, check):
+    config = write_config(tmp_path, "http://127.0.0.1:9", source, checks=[check])
     notice = "1 saved question includes images. Prompt sizes and time estimates count text only"
     outputs = {}
     for name, arguments in {"text": [], "json": ["--output-format", "json"], "shown": ["--show-config"]}.items():

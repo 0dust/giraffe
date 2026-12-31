@@ -166,7 +166,7 @@ class EvidenceWriter:
     def progress(self, event: dict) -> None:
         if (event.get("event", "").startswith(("check_", "condition_"))
                                  or event.get("check") or event.get("condition_summary")
-                                 or event.get("event") in {"scale_down_updated", "timeout_warning"}):
+                                 or event.get("event") in {"scale_down_updated", "timeout_warning", "knee_measured"}):
             if self._closed or self._error is not None:
                 self.dropped_count += 1
                 return

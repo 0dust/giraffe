@@ -40,6 +40,7 @@ CHECK_NAMES = {
     "first_output": "First answer",
     "generation": "Generation",
     "load": "Load test",
+    "knee": "Knee discovery",
     "scale_down": "Scale-down continuity",
     "context": "Context recall",
     "correctness": "Answer correctness",
@@ -72,6 +73,7 @@ SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attri
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
                "correctness", "json", "cancellation", "recovery", "gpu", "scale_down")
 DEFAULT_CHECKS = ("access", "serving", "correctness", "first_output")
+DEFAULT_KNEE_CAP = 64
 
 
 class Model(BaseModel):
@@ -444,6 +446,8 @@ def required_concurrency(config) -> dict[str, Any]:
         elif check == "load":
             from giraffe.load_test import required_slots
             peak = required_slots(config)
+        elif check == "knee":
+            peak = config.knee_cap
         by_check[check] = peak
     per_target = max(by_check.values(), default=1)
     return {"per_target_peak": per_target,
@@ -2343,7 +2347,7 @@ class RunConfig(Model):
 
     def validate_pack_images(self) -> None:
         if (self.request_source == "request_pack" and self.request_pack
-                and {"load", "correctness"}.intersection(self.checks) and self.request_pack.images_omitted):
+                and {"load", "correctness", "knee"}.intersection(self.checks) and self.request_pack.images_omitted):
             raise PydanticCustomError("request_pack_images_omitted",
                 "These questions come from a saved run, which does not keep image data. "
                 "Load the original request pack (--request-pack FILE) before running them.",
@@ -2370,6 +2374,10 @@ class RunConfig(Model):
             raise ValueError(f"unsupported check: {check_id}")
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
+        if check_id == "knee":
+            return {"concurrency": self.concurrency or DEFAULT_KNEE_CAP,
+                    "max_requests": self.max_requests, "max_duration_seconds": self.max_duration_seconds,
+                    "max_output_tokens": self.max_output_tokens, "request_timeout_seconds": self.request_timeout_seconds}
         options = self.test_options.get(check_id, CheckOptions())
         special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
@@ -2432,6 +2440,12 @@ class RunConfig(Model):
         if "access" in self.checks:
             resolved["request_timeout_seconds"] = self.effective_check("access")["request_timeout_seconds"]
         return resolved
+
+    @property
+    def knee_cap(self) -> int:
+        """Share the discovery ceiling between endpoints running at the same time."""
+        targets = len(self.targets) if self.overlap_models else 1
+        return max(1, (self.concurrency or DEFAULT_KNEE_CAP) // targets)
 
     def inherited_concurrency(self, value: int) -> int:
         if self.concurrency is None:

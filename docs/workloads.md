@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Running and baselines](running.md)
 
-The public catalog has 16 checks. **Load test** combines the former concurrency,
+**Load test** combines the former concurrency,
 capacity and arrival checks. Workloads share configured run-wide request, duration
 and concurrency ceilings; Load test has its own token profile and request timeout.
 Review the [expanded example](../examples/workloads.yaml) and its effective settings
@@ -156,6 +156,109 @@ observation count.
 The planner's `known_total` is the number of known planned requests: charged
 requests it can count in advance across all targets. It excludes exempt probes,
 the optional performance-evidence reserve and adaptive traffic.
+
+## Knee discovery
+
+Select **Knee discovery** under **Speed & load**, or run with `--checks knee`.
+The check estimates where adding concurrent requests yields little more
+throughput. An endpoint may still answer at higher concurrency with longer
+waits. Use [Load test](#load-test) to check acceptance criteria at chosen levels.
+
+The default maximum is 64 concurrent requests for discovery. An explicit
+Simultaneous limit (`concurrency`) replaces it and applies across the run.
+Overlapping endpoints divide the cap evenly, rounding down. If there are
+more endpoints than slots, they take turns. Total time (`max_duration_seconds`)
+and total requests (`max_requests`) are unset by default. Edits in the settings
+sheet change the shared run limits. Reset clears all three overrides.
+A concurrency cap alone does not limit the total number of requests.
+
+Discovery uses the run's model, streaming and request options, output cap and
+request timeout. Each measurement repeats the same built-in short requests,
+custom fixtures or saved request pack. Case-specific caps and fixture timeouts
+still apply. Discovery cycles through every case equally and measures valid
+completions without grading answers or calling judges. Repeated prompts can
+benefit from caching.
+
+Giraffe starts at one concurrent request and doubles up to the cap while
+looking for a plateau. At each level it compares two windows. The second
+reverses the fixture order so different requests can finish last. Each contains
+whole cycles of the workload and at least the larger of `limits.min_samples`
+and four requests per worker. Workers replace completed requests. Throughput
+is the number of valid completions divided by the combined time from first
+dispatch through last completion in each window, including drain.
+
+A partially filled final batch can lower measured throughput even when the
+server is stable. Giraffe adds the fewest whole workload cycles needed to
+keep that loss within 5% for equal-duration requests on any fixed number of
+identical workers up to the requested concurrency. Higher levels can therefore
+require more requests.
+
+If the two windows disagree, drain leaves too many slots idle or the
+curve gives conflicting answers, Giraffe can revisit a level with longer
+windows. Each window grows to four times its previous size or 20 requests
+per worker, whichever is larger. Growth stops at the larger of 512 requests
+and 60 requests per worker, rounded up to whole workload cycles. An initial
+window already that large does not grow. A run can still require thousands
+of requests. The same request and time limits apply throughout.
+
+Earlier attempts stay visible as superseded. Giraffe uses the latest pair
+for each level. It compares the combined rates of all attempts at that
+level and retains each individual window with a relative standard error
+of at most 2.5% in the same comparison. A difference over 10% after
+allowing for idle slots prevents an estimate, even on the first pair.
+
+A candidate must reach 95% of the highest measured throughput, after a gain
+of at least 25% on a measured doubling. Two higher levels must stay in that
+band and the highest must reach at least 1.5 times the candidate concurrency.
+Giraffe probes gaps near the boundary until it has measured the first qualifying
+integer and its lower neighbour. These two levels must be the final two
+measurements, in either order. Otherwise a speed change during the search
+can look like a gain from adding concurrency. Giraffe rechecks the missing
+level and recomputes the whole curve. At the window size limit, each of
+the two levels can have one more pair of the same size for confirmation.
+This allowance renews only when a previously tested concurrency above the
+proposed knee completes a larger pair of windows. Each such increase can
+require both levels to be confirmed again, adding 2,048 requests if all
+four windows contain 512 requests each. Request and time limits still apply.
+If the curve supports a different knee during confirmation, discovery
+stops as inconclusive. A temporary peak can still affect the first estimate
+and a change between consecutive measurements can still affect the result.
+
+Both window orders must independently support the same estimate as the
+combined curve. At every measured level Giraffe checks whether filling idle
+slots at the observed mean request duration could move a lower level into
+the band or raise the peak enough to exclude the candidate. Only measured
+rates support an estimate. If the boundary remains sensitive to drain or
+variation at the growth limit, discovery is inconclusive.
+
+To decide where to collect more evidence, Giraffe estimates variation in
+client request duration separately for each fixture within each window.
+When multiple levels are within 10% of peak, their relative standard
+errors must be at most 2.5%, half the plateau band. A single observation
+per fixture cannot establish that precision. This sampling rule cannot
+guarantee accuracy under correlated delays or changing service speeds.
+Client and network overhead can shift the measured knee away from a
+server's worker count.
+
+At higher concurrency, adjacent levels can be hard to distinguish. For
+example, with 16 identical service slots, 15 busy slots would reach 93.75%
+of capacity, only 1.25 percentage points below the threshold. A gradual
+batching curve can also leave several nearby levels close to 95%. Discovery
+can spend thousands of requests and still give no estimate. A rate
+disagreement alone cannot distinguish sampling noise from a change in
+service speed.
+
+A pass means the measurements support that estimate. Discovery stays
+inconclusive if the range is too short, throughput stays flat or keeps scaling,
+or the curve drops by more than 5% or crosses the boundary repeatedly.
+Each window must reach the requested concurrency and average at least 80% of
+it. Failed requests, unreliable timing, incomplete windows or a greater than
+10% difference between the final pair of rates prevent an estimate. Stop preserves
+partial measurements. The results and exported `report.json` include
+`metrics.points` in execution order with requested and observed concurrency,
+valid completions per second, p95 latency, error counts and window timings.
+Automatic baseline comparisons leave discovery uncovered because the measured
+concurrency mix can differ between runs.
 
 ## Load test
 
@@ -602,8 +705,13 @@ An explicit global or per-check `stream_gap_ms: null` disables the generation
 stream-gap sanity default. The first-output sanity bound applies only to the
 `first_output` check; other checks keep their configured timing limits.
 
-First-output and generation checks use ordinary serial requests; loaded timing
+First-output and generation checks use ordinary serial requests. Loaded timing
 belongs to the corresponding load check. Serving excludes sustained recovery traffic.
+HTTP 429 and 503 responses make Knee discovery inconclusive. They stay out of
+ordinary response checks only when the client observed another request in flight
+to the same target during the rejected request. A request that ran alone still
+counts toward ordinary checks, even at a higher requested concurrency.
+Rate-limit pauses and the shared error stop for HTTP 503 still apply.
 Other stress traffic exempts timeouts and intentional cancellations, but non-timeout
 HTTP and protocol failures still enter serving checks and `stop_after_errors`. HTTP 429 responses
 are tracked separately. Giraffe pauses ordinary dispatch to that target for `Retry-After` (one second

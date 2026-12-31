@@ -983,8 +983,8 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
     count = count if count is not None else run.config.samples
     workload = specs[0].workload if specs else {}
     request_parameters = {"concurrency": concurrency,
-        "same_prompt": bool(specs) and len({json.dumps(specs[i % len(specs)].messages, sort_keys=True)
-                                           for i in range(count)}) == 1}
+        "same_prompt": len({json.dumps(specs[i].messages, sort_keys=True)
+                            for i in range(min(count, len(specs)))}) == 1}
     run.start_condition(target.name, scenario, workload, count, request_parameters=request_parameters)
     run.emit("scenario_started", target.name, scenario, planned_requests=count)
     if not specs:
