@@ -2775,6 +2775,8 @@ function renderRecentEndpoints() {
 // Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
 // Remembers the form target's authoritative profile (whole-config loads, Quick fill) per scrape URL; typing records nothing.
 const metricsProfiles=new Map();
+// One pending choice for the active server; an explicit exporter retains its own profile.
+let quickFill=null;
 // The URL the runner scrapes (telemetry._scrape_runtime), as its HTTP client normalizes it: metrics_url, else the server origin's /metrics.
 // An explicit metrics_url is compared as HTTPX requests it (httpx._urlparse): origin normalized, literal ./.. segments
 // dropped (never %2E), characters outside its path/query safe sets UTF-8 percent-encoded, existing %XX kept, fragment dropped.
@@ -2803,7 +2805,16 @@ function knownMetricsProfile(target) {
   }
   return 'unknown';
 }
-function resolvedMetricsProfile(previous,next) {return metricsSource(previous)===metricsSource(next)?previous.metrics_profile || 'unknown':knownMetricsProfile(next);}
+function quickFillFor(target) {return quickFill?.source===metricsSource({url:target?.url})?quickFill:null;}
+function declaredEngine(target) {
+  const discovery=target?.deployment?.discovery;
+  return quickFillEngines().find(engine=>engine.discovery===discovery&&discovery
+    ||!target?.metrics_url&&engine.metrics_profiles.includes(target?.metrics_profile))?.id;
+}
+function resolvedMetricsProfile(previous,next) {
+  const selected=!String(next.metrics_url || '').trim()&&quickFillFor(next);
+  return selected?selected.profile:metricsSource(previous)===metricsSource(next)?previous.metrics_profile || 'unknown':knownMetricsProfile(next);
+}
 function retargetMetricsProfile(previous,next,profile=null) {
   profile ||= resolvedMetricsProfile(previous,next);
   if(profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
@@ -2812,7 +2823,7 @@ function useRecentEndpoint(url,model) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     form.elements.url.value=url;form.elements.url.setCustomValidity('');form.elements.model.value=model;form.elements.model.setCustomValidity('');
-    state.autoModel=null;invalidateModelDiscovery();
+    quickFill=null;state.autoModel=null;invalidateModelDiscovery();
     // A Recent pick selects a saved target: on the source the form will scrape, its recorded profile wins (history, not memory).
     const trimmed=value=>String(value || '').trim(),saved=(state.runs || []).flatMap(run=>run.targets || []).find(past=>trimmed(past.url)===trimmed(url)&&trimmed(past.model)===trimmed(model));
     const forced=saved&&metricsSource(saved)===metricsSource({url,metrics_url:form.elements.metrics_url?.value})?saved.metrics_profile || 'unknown':null;
@@ -2826,16 +2837,18 @@ function useRuntimeShortcut(runtime) {
   const url=`http://localhost:${engine.default_port}/v1`;
   try {
     assertAppliedConfig();const form=$('#new-run-form');captureFormDraft();
+    const current=state.config?.targets?.[0] || {},previousEngine=quickFillFor(current)?.engine || declaredEngine(current);
     const urlChanged=form.elements.url.value.trim()!==url;
-    // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile;
-    // other runtimes never keep a profile that Quick fill sets for one engine on the source they resolve to.
-    const current=state.config?.targets?.[0] || {},resolved=resolvedMetricsProfile(current,{...current,url,metrics_url:null});
-    const metricsProfile=form.elements.metrics_url?.value.trim()?null:engine.quick_fill_sets_profile?engine.metrics_profiles[0]
-      :quickFillEngines().some(item=>item.quick_fill_sets_profile&&item.metrics_profiles.includes(resolved))?'unknown':null;
-    if(!urlChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
-    if(urlChanged){
+    const serverChanged=urlChanged||Boolean(previousEngine&&previousEngine!==engine.id);
+    const resolved=resolvedMetricsProfile(current,{...current,url,metrics_url:null});
+    const profile=engine.quick_fill_sets_profile?engine.metrics_profiles[0]
+      :engine.metrics_profiles.includes(resolved)?resolved:'unknown';
+    quickFill={source:metricsSource({url}),engine:engine.id,profile};
+    const metricsProfile=form.elements.metrics_url?.value.trim()?null:profile;
+    if(!serverChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
+    if(serverChanged){
       form.elements.url.value=url;form.elements.url.setCustomValidity('');
-      clearAPIKey();
+      clearAPIKey();updateAPIKeySummary();
       if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
       state.autoModel=null;invalidateModelDiscovery();
     }
@@ -4015,7 +4028,7 @@ async function rerun({step=1,baseline,focusPath=null}={}){
     return;
   }
   source=normalizeRateThreshold(source);state.browserLimits=[];
-  state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
+  quickFill=null;state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
   state.returnToReview=false;
   if(step===2){state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
@@ -4028,7 +4041,7 @@ function captureFormDraft({metricsProfile=null,remember=true}={}) {
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
+  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;if(!quickFillFor(state.config.targets?.[0]))quickFill=null;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
 }
 async function restoreDraft() {
   try{
@@ -4093,6 +4106,10 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     if(!intent.current())return;
     captureFormDraft();
     state.loadPanels={};
+    const before=state.config.targets?.[0],after=result.config.targets?.[0];
+    const connection=target=>{const copy={...target};delete copy.metrics_url;delete copy.metrics_profile;return copy;};
+    if(importing||!sameConfig(connection(before),connection(after))
+      ||!after?.metrics_url&&before?.metrics_profile!==after?.metrics_profile)quickFill=null;
     state.browserLimits=[];state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;

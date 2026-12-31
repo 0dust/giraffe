@@ -474,3 +474,80 @@ assert.equal(nodes['#connection-auth'].open,true);
 assert.equal(nodes['#new-run-form'].elements.api_key.focused,true);
 assert.equal(oldInput.focused,undefined);
 """)
+
+
+def quick_fill_regression(script):
+    from tests.test_concurrent_load_ui_review import FORM
+    browser_logic(FORM + r'''
+const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
+updateBounds=renderModelDiscovery=syncConfigView=syncSetupStep=toast=()=>{};renderNew=remount;
+configError=error=>{if(error)throw error;};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body)};};
+const base=structuredClone(state.config.targets[0]);
+const load=async target=>{metricsProfiles.clear();state.runs=[];const config=structuredClone(state.config);
+ config.targets=[{...structuredClone(base),name:'local',model:'m',metrics_url:null,...target}];
+ await applyConfig(JSON.stringify(config),{importing:true});form.elements.metrics_url.value=target.metrics_url || '';};
+const profile=()=>readForm(true).config.targets[0].metrics_profile;
+const typeMetrics=url=>{form.elements.metrics_url.value=url;captureFormDraft();};
+''' + script)
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_new_shortcuts_reject_incompatible_history_profiles():
+    quick_fill_regression(r'''
+for(const [engine,url,stale,matching] of [
+ ['TGI','http://localhost:8080/v1','vllm-v1','tgi'],
+ ['LMDeploy','http://localhost:23333/v1','sglang','lmdeploy']]){
+ for(const previous of [stale,matching]){
+  await load({url:'http://start/v1',metrics_profile:'unknown'});
+  state.runs=[{targets:[{url,model:'m',metrics_profile:previous}]}];
+  useRuntimeShortcut(engine);assert.equal(profile(),previous===matching?matching:'unknown');
+ }
+}
+''')
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_shared_port_shortcuts_invalidate_connection_and_preserve_repeat_and_manual_model():
+    quick_fill_regression(r'''
+for(const [first,second] of [['mlx-lm','TGI'],['vLLM','TensorRT-LLM']]){
+ await load({url:'http://start/v1',metrics_profile:'unknown'});useRuntimeShortcut(first);
+ const url=form.elements.url.value;
+ form.elements.model.value='found-model';state.autoModel='found-model';
+ sessionAPIKey={url,key:'dummy-key'};state.modelDiscovery={status:DISCOVERY.PENDING,key:modelDiscoveryKey()};
+ const sequence=state.modelDiscoverySequence;
+ useRuntimeShortcut(second);
+ assert.equal(form.elements.url.value,url);assert.equal(apiKeyFor(url),'');
+ assert.equal(form.elements.model.value,'');assert.equal(state.autoModel,null);
+ assert.equal(state.modelDiscovery,null);assert(state.modelDiscoverySequence>sequence);
+ form.elements.model.value='manual-model';sessionAPIKey={url,key:'new-key'};
+ const revision=state.configRevision;useRuntimeShortcut(second);
+ assert.equal(form.elements.model.value,'manual-model');assert.equal(apiKeyFor(url),'new-key');
+ assert.equal(state.configRevision,revision);
+ useRuntimeShortcut(first);assert.equal(form.elements.model.value,'manual-model');assert.equal(apiKeyFor(url),'');
+}
+// A whole-target import must not retain the prior shortcut identity.
+await load({url:'http://localhost:8000/v1',metrics_profile:'vllm-v1'});
+form.elements.model.value='found-model';state.autoModel='found-model';
+sessionAPIKey={url:form.elements.url.value,key:'imported-key'};
+useRuntimeShortcut('TensorRT-LLM');assert.equal(form.elements.model.value,'');assert.equal(apiKeyFor(form.elements.url.value),'');
+''')
+
+
+@pytest.mark.parametrize('exporter', ['http://localhost:9400/metrics', 'http://localhost:8000/metrics'])
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_clearing_exporter_restores_the_selected_engine_profile(exporter):
+    quick_fill_regression('const exporter=' + json.dumps(exporter) + r''';
+await load({url:'http://start/v1',metrics_profile:'unknown'});
+useRuntimeShortcut('TensorRT-LLM');typeMetrics(exporter);
+const explicitProfile=profile();useRuntimeShortcut('vLLM');assert.equal(profile(),explicitProfile);
+// An unrelated JSON edit must preserve the choice while the exporter is active.
+const edited=structuredClone(state.config);edited.max_requests=77;
+await applyConfig(JSON.stringify(edited));form.elements.metrics_url.value=exporter;
+typeMetrics('');assert.equal(profile(),'unknown');
+// The pending choice must not overwrite an explicit exporter's remembered parser.
+await load({url:'http://localhost:8000/v1',metrics_url:exporter,metrics_profile:'sglang'});
+useRuntimeShortcut('TensorRT-LLM');assert.equal(profile(),'sglang');
+assert.equal(metricsProfiles.get(metricsSource({metrics_url:exporter})),'sglang');
+typeMetrics('');assert.equal(profile(),'tensorrt-llm');
+''')
