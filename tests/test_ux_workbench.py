@@ -578,3 +578,22 @@ typeMetrics('');assert.equal(profile(),'vllm-v1');
 metricsProfiles.set('http://localhost:9400/metrics','sglang');
 typeMetrics('http://localhost:9400/metrics');assert.equal(profile(),'sglang');
 ''')
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_json_removing_exporter_keeps_its_explicitly_requested_profile():
+    quick_fill_regression(r'''
+const url='http://localhost:8080/v1',exporter='http://localhost:8080/metrics';
+await load({url,metrics_url:exporter,metrics_profile:'tgi'});
+useRuntimeShortcut('mlx-lm');
+const edited=structuredClone(state.config);edited.targets[0].metrics_url=null;
+await applyConfig(JSON.stringify(edited));captureFormDraft();
+assert.equal(profile(),'tgi');
+typeMetrics(exporter);assert.equal(profile(),'tgi');
+// The authoritative imported engine still invalidates a later same-port switch.
+form.elements.model.value='found-model';state.autoModel='found-model';
+sessionAPIKey={url,key:'dummy-key'};
+// Return to implicit metrics, where the JSON target declares TGI.
+typeMetrics('');useRuntimeShortcut('mlx-lm');
+assert.equal(form.elements.model.value,'');assert.equal(apiKeyFor(url),'');
+''')

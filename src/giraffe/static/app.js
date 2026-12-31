@@ -4120,7 +4120,7 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     const before=state.config.targets?.[0],after=result.config.targets?.[0];
     const connection=target=>{const copy={...target};delete copy.metrics_url;delete copy.metrics_profile;return copy;};
     if(importing||!sameConfig(connection(before),connection(after))
-      ||!after?.metrics_url&&before?.metrics_profile!==after?.metrics_profile)quickFill=null;
+      ||!after?.metrics_url&&(before?.metrics_url||before?.metrics_profile!==after?.metrics_profile))quickFill=null;
     state.browserLimits=[];state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;
