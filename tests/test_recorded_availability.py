@@ -6,13 +6,16 @@ from giraffe.measurement_reasons import MeasurementField, MeasurementReason
 from tests.test_performance import record, report, summary
 
 
-def test_every_measurement_reason_has_a_sentence_and_an_action():
+def test_every_measurement_reason_has_a_sentence_and_applicable_action():
     assert set(REASONS) == {*get_args(MeasurementReason), "journal_not_retained"}
     assert {field for fields in REQUEST_FIELDS.values() for field in fields} | {"outcome"} == set(get_args(MeasurementField))
     for code, item in REASONS.items():
         assert item.cause in CAUSES
         assert item.reason and len(item.reason) <= LIMITS["reason"], code
-        assert item.action and len(item.action) <= LIMITS["action"], code
+        if code in {"tool_call", "tool_only_reply"}:
+            assert item.action is None
+        else:
+            assert item.action and len(item.action) <= LIMITS["action"], code
 
 
 def test_absent_codes_cannot_be_reconstructed_from_identical_leftovers():

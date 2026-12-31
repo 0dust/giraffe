@@ -38,6 +38,8 @@ def test_tool_only_and_mixed_content_are_distinct(monkeypatch, whitespace_after)
     assert mixed.valid and mixed.last_output_ms == 100
     assert "tool_only_reply" not in mixed.missing_reasons.values()
     assert mixed.missing_reasons["read_gaps_ms"] == "single_answer_read"
+    rows = summary(report([mixed], config={"targets": [{"name": "fake"}]}))["metrics"]
+    assert "buffer" not in rows["answer_read_gap"]["action"]
 
 
 @pytest.mark.parametrize("intermediate", [{"completion_tokens": 2}, {}])
@@ -251,6 +253,8 @@ def test_reasoning_read_cap_does_not_erase_answer_timings(monkeypatch):
     assert "last_output_ms" not in record.missing_reasons
     assert record.missing_reasons["reasoning_read_gaps_ms"] == "read_timestamps_capped"
     assert record.missing_reasons["read_gaps_ms"] == "single_answer_read"
+    rows = summary(report([record], config={"targets": [{"name": "fake"}]}))["metrics"]
+    assert "buffer" not in rows["answer_read_gap"]["action"]
 
 
 @pytest.mark.parametrize("limit,tokens,expected", [

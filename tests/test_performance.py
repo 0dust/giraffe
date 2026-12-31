@@ -385,7 +385,7 @@ def test_single_token_arrivals_have_no_grouping_detail_and_exclusions_name_reaso
     itl=summary(report([one, buffered]))["metrics"]["itl"]
     assert itl["value"] == 150 and itl["detail"] is None
     assert itl["grouping"] == {"arrivals": 3, "multi_token_arrivals": 0, "tokens_per_arrival_mean": 1}
-    assert itl["exclusion_reasons"] == {"Every answer token arrived in one network read.": 1}
+    assert itl["exclusion_reasons"] == {"Every answer token arrived in one network read, leaving no interval to time.": 1}
 
 
 def test_cli_kpi_line_reports_tokens_per_arrival_for_grouped_itl():

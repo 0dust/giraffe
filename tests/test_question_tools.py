@@ -707,6 +707,7 @@ async def test_live_performance_gives_the_tool_call_reason(tmp_path, monkeypatch
     pace = target["summaries"][target["default_window"]]["metrics"]["generation_pace"]
     assert pace["cause"] == "not_applicable"
     assert "1/1" in pace["reason"] and "Tool-call replies had no answer text." in pace["reason"]
+    assert pace["action"] is None
 
 
 @pytest.mark.parametrize("retention", ["none", "all"])

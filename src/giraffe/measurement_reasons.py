@@ -108,7 +108,7 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
         missing["reasoning_tokens"] = "no_reasoning_tokens" if reasoning else "no_reasoning"
     # Whitespace alongside a call is not an answer-bearing read. A capped
     # stream resets answer_reads, so its zero cannot establish a tool-only reply.
-    tool_only = bool(record.tool_calls and not record.answer_reads and not reads_truncated)
+    tool_only = not record.answer_reads and not reads_truncated and record.returned_tool_calls
     for key in ("first_output_ms", "last_output_ms"):
         if getattr(record, key) is None:
             missing[key] = ("read_timestamps_capped" if reads_truncated else
@@ -136,10 +136,8 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
         code = pace[0]
         if tool_only:
             missing["generation_pace"] = "tool_only_reply"
-        elif code == "single_read" and reads_truncated:
+        elif code == "truncated":
             missing["generation_pace"] = "read_timestamps_capped"
-        elif code == "single_read" and not record.answer_reads:
-            missing["generation_pace"] = "no_answer_text"
         elif code == "final_only_usage" and record.output_events_truncated and record.first_read_output_tokens is None:
             missing["generation_pace"] = "output_events_capped"
         elif code == "no_usage":

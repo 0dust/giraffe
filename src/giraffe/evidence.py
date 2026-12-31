@@ -423,9 +423,13 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                 elif value.get("type") == "dropped":
                     dropped = max(dropped, int(value["count"]))
                 elif value.get("type") == "record":
-                    record = RequestRecord.model_validate(value["record"])
-                    if type(value.get("sent")) is bool:
-                        record.sent = value["sent"]
+                    # Timing validation needs the journal's final send flag.
+                    # Leave malformed nested flags for RequestRecord to reject.
+                    raw_record = value["record"]
+                    if type(value.get("sent")) is bool and (
+                            raw_record.get("sent") is None or type(raw_record["sent"]) is bool):
+                        raw_record["sent"] = value["sent"]
+                    record = RequestRecord.model_validate(raw_record)
                     record._budget_exempt = value.get("budget_exempt", False)
                     record._budget_exemption = value.get("budget_exemption")
                     # The journal precedes judging; never infer a judge outcome. A must_not_contain

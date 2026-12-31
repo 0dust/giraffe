@@ -2132,6 +2132,9 @@ class LLMClient:
                     usage_consistent=usage_consistent, separate_reasoning=separate_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
+            if record.valid and not stream and record.stream_end_ms is not None:
+                from .gateway_response import service_timing
+                record._service_timing_candidate = service_timing(response.headers, record.stream_end_ms)
             record_client_reasons(record, reads_truncated=reads_truncated,
                                   reasoning_seen=reasoning_seen,
                                   reasoning_reads_truncated=reasoning_reads_truncated)

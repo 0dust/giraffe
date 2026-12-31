@@ -202,6 +202,7 @@ def no_arrivals(key, reason):
 # metadata or missing timestamps here to reconstruct their decisions.
 LATENCY_ACTION = "Set Maximum completion time per response (ms) (load_test.pass_criteria.max_completion_ms)."
 CHECK_OUTCOMES = "Open the request evidence in Outcomes."
+SINGLE_READ_ACTION = "Raise the output length. Check for buffering only if long answers still arrive all at once."
 REASONS = {
     "prepared_failed": Explanation("data_missing", "Local preparation failed before sending.", "Check the request inputs and retry."),
     "timed_out": Explanation("data_missing", "The request timed out.", "Check the request deadline and endpoint latency."),
@@ -215,8 +216,8 @@ REASONS = {
     "no_answer_text": Explanation("data_missing", "The reply contained no answer text.", "Check the finish reason and the returned answer."),
     "reasoning_budget_exhausted": Explanation("data_missing", "Reasoning exhausted the output cap before the answer.",
                                              "Raise Output cap (--max-output-tokens) so the model can finish reasoning and answer."),
-    "tool_only_reply": Explanation("not_applicable", "Tool-call replies had no answer text.", "Use a workload that requests a text answer."),
-    "tool_call": Explanation("not_applicable", "Tool-call replies lack a separate answer-token stream to time.", "Use a plain-text request."),
+    "tool_only_reply": Explanation("not_applicable", "Tool-call replies had no answer text."),
+    "tool_call": Explanation("not_applicable", "Tool-call replies do not establish answer-token pace."),
     "not_streamed": Explanation("not_applicable", "The reply was not streamed.", "Turn streaming on (omit --no-stream)."),
     "no_content_event": Explanation("data_missing", "No qualifying streamed content event was observed.", "Check the streamed content events."),
     "no_reasoning": Explanation("not_applicable", "The reply had no reasoning content.", "No change is needed for replies without reasoning."),
@@ -225,10 +226,11 @@ REASONS = {
     "read_timestamps_capped": Explanation("data_missing", "The client reached its read timestamp cap.", "Collect a shorter response."),
     "output_events_capped": Explanation("data_missing", "Receipt-event evidence was truncated.", "Collect a shorter response."),
     "short_answer": Explanation("too_few_samples", "The answer had one token or fewer.", "Raise Output cap (--max-output-tokens) or request longer answers."),
-    "single_read": Explanation("data_missing", "Answer text arrived in a single network read, leaving no first-to-last interval.",
-                               "Request a longer answer. Check for buffering only if long answers still arrive all at once."),
-    "single_arrival": Explanation("data_missing", "Every answer token arrived in one network read.", "Check the answer length and streamed token arrivals."),
-    "single_answer_read": Explanation("too_few_samples", "Answer text arrived in one network read.", "Check the answer-read count."),
+    "single_read": Explanation("data_missing", "Only a single network read contained visible answer text, leaving no first-to-last interval.",
+                               SINGLE_READ_ACTION),
+    "single_arrival": Explanation("data_missing", "Every answer token arrived in one network read, leaving no interval to time.", SINGLE_READ_ACTION),
+    "single_answer_read": Explanation("too_few_samples", "Answer text arrived in one network read, leaving no first-to-last interval.",
+                                      SINGLE_READ_ACTION),
     "zero_elapsed": Explanation("too_few_samples", "The request had no positive elapsed time.", "Check the recorded client timing interval."),
     "no_timing": Explanation("data_missing", "First/last answer times did not establish a positive interval.", "Check the answer-read timestamps."),
     "no_usage_counts": Explanation("data_missing", "The reply had no token counts for completion (usage.completion_tokens).", "Check for usage.completion_tokens."),
@@ -347,6 +349,10 @@ def _counted(key, records, fields, f):
             reason = f"{f.run_stop[1]} {reason}"
         reasons.append(reason)
         action = _measurement_action(code, item, f)
+        if code == "single_answer_read" and (count != len(records) or any(
+                "read_timestamps_capped" in r.missing_reasons.values() or r.missing_reasons.get("generation_pace") == "tool_call"
+                for r in records)):
+            action = "Check the answer-read count."
         if action and action not in actions:
             actions.append(action)
 
