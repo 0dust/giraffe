@@ -11,7 +11,7 @@ from giraffe.runner import _checks
 NAMES = {
     'access': 'Endpoint response', 'serving': 'Response validity',
     'first_output': 'First answer', 'generation': 'Generation',
-    'load': 'Load test', 'context': 'Context recall',
+    'load': 'Load test', 'knee': 'Knee discovery', 'context': 'Context recall',
     'correctness': 'Answer correctness', 'json': 'JSON correctness',
     'cancellation': 'Cancellation & timeouts', 'recovery': 'Recovery after load',
     'gpu': 'GPU metrics', 'prefix': 'Prompt cache evidence', 'prefill': 'Prompt processing speed',

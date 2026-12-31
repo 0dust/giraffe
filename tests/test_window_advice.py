@@ -432,7 +432,7 @@ def test_export_reads_each_window_once_for_advice(monkeypatch):
         assert exported["values"][exported["keys"][f"{target}|{window}"]]["targets"][0]["summaries"] == summaries
 
 
-@pytest.mark.parametrize("schema", range(8, 16))
+@pytest.mark.parametrize("schema", range(8, 17))
 @pytest.mark.parametrize("versioned", [True, False])
 def test_saved_report_with_earlier_advice_is_explained_again(schema, versioned):
     value = run(gateway())

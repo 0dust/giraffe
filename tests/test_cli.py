@@ -299,7 +299,7 @@ def test_describe_has_full_authoritative_schema_without_traffic(platform, monkey
     assert next(check for check in result["checks"] if check["id"] == "gateway_access")["optional"]
     assert "GatewayAccess" in result["config_schema"]["$defs"]
     assert any(check["id"] == "gateway_attribution" for check in result["checks"])
-    assert len(result["checks"]) == 21
+    assert len(result["checks"]) == 22
     assert any(check["id"] == "scale_down" for check in result["checks"])
     assert "runtime availability" in result["validation_note"]
 
@@ -612,6 +612,16 @@ def test_preview_stdin_allows_blank_model_without_side_effects(monkeypatch, caps
         "config": draft.model_dump(mode="json"), "request_pack_preview": pack_preview(draft),
         "request_plan": expected}
     assert not list(tmp_path.iterdir())
+
+
+def test_preview_text_explains_adaptive_knee_without_a_zero_request_forecast(monkeypatch, capsys):
+    values = {"targets": [{"name": "local", "url": "http://localhost", "model": "m"}], "checks": ["knee"]}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(values)))
+    assert main(["preview", "--config", "-", "--output-format", "text"]) == 0
+    output = capsys.readouterr().out
+    assert "Knee discovery" in output and "64 per endpoint" in output
+    assert "Maximum duration: Not set" in output and "Maximum requests: Not set" in output
+    assert "adaptive" in output and "Known requests per target: 0" not in output
 
 
 def test_describe_exposes_pack_contract(capsys):

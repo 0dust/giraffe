@@ -38,6 +38,7 @@ _CHECK_DEFINITIONS = (
     CheckDefinition("tools", ("tools",), "interactions",
                     ("tool_calling", "forced_tool_diagnostic", "tool_checks")),
     CheckDefinition("load", ("load_test",), "stress", ("load_test",)),
+    CheckDefinition("knee", ("knee",), "stress"),
     CheckDefinition("scale_down", ("scale_down",), "stress", ("scale_down",)),
 )
 

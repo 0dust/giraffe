@@ -73,6 +73,7 @@ metrics retain the supporting per-case evidence.
 | Check | Example reason | Evidence |
 | --- | --- | --- |
 | Prefix | `prefix_reuse_not_observed` | A majority of planned repeats did not show reuse. Prefix is observational, so a failing evaluation is reported as inconclusive. |
+| Knee discovery | `knee_not_established` | The tested levels did not establish a reliable throughput plateau. See the measured curve and stop reason. |
 | Sessions | `session_concurrency_below_two` | The configured concurrency did not allow two conversations to overlap. |
 | Consistency | `strict_consistency_violated` | Completed answers varied within a level or against the level-1 comparison. |
 | Tools | `tool_fixture_failed` | One or more fixture and delivery-mode cases failed. The reason lists the failed components and counts the cases. |
@@ -220,6 +221,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `user_slots_differs` | `not_comparable` | Changed available slots constrained scheduled offers. |
 | `load_work_excluded` | `not_comparable` | Load work cannot be compared. |
 | `scale_down_unsupported` | `not_comparable` | Separate scale-down events cannot be compared. |
+| `knee_unsupported` | `not_comparable` | Knee discovery can measure different concurrency levels in each run. |
 | `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs. |
 
 ### Load acceptance changes

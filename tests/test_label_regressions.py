@@ -3,15 +3,18 @@
 import threading
 import asyncio
 import json
+from unittest.mock import Mock
 
 import pytest
 
+from giraffe import request_engine
 from giraffe.conditions import condition_for
 from giraffe.models import RequestRecord, RequestSpec
 from giraffe.runner import _Run
 from giraffe.workloads import spec
 from tests.test_condition_tracking import configuration
 from tests.test_ux_results import run_render_checks
+from tests.virtual_clock import run_virtual
 
 
 class RecordingClient:
@@ -52,6 +55,22 @@ async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
     parameters = run.observations["local"]["conditions"][0]["condition"]["parameters"]
     assert parameters["input_chars"] == [5, 6]
     assert parameters["output_tokens"] == 24
+
+
+@pytest.mark.parametrize(("prompts", "count", "same"), [
+    (["a"], 10, True), (["a", "a", "b"], 2, True), (["a", "b"], 5, False),
+])
+def test_same_prompt_only_inspects_the_scheduled_prefix_once(monkeypatch, prompts, count, same):
+    config = configuration()
+    run = _Run(config, None, None)
+    requests = [spec(prompt, "short", "serving") for prompt in prompts]
+    serializer = Mock(wraps=json)
+    monkeypatch.setattr(request_engine, "json", serializer)
+    records = run_virtual(monkeypatch, run.group(config.targets[0], RecordingClient(), requests, "warm", count=count))
+    assert len(records) == count
+    parameters = run.observations["local"]["conditions"][0]["condition"]["parameters"]
+    assert parameters["same_prompt"] is same
+    assert serializer.dumps.call_count <= min(count, len(requests))
 
 
 async def test_dispatch_callback_updates_the_original_workload_seen_by_the_record():

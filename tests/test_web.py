@@ -455,7 +455,7 @@ async def test_bootstrap_has_blank_model_and_no_automatic_traffic(tmp_path, monk
         from giraffe.models import CHECK_NAMES
         assert {check["id"] for check in result["checks"]} == set(CHECK_NAMES)
         assert any(check["id"] == "gateway_attribution" for check in result["checks"])
-        assert len(result["checks"]) == 21
+        assert len(result["checks"]) == 22
         assert next(check for check in result["checks"] if check["id"] == "scale_down")["optional"] is True
         assert "scale_down" not in result["config"]["checks"]
         assert result["config"]["scale_down"] is None
@@ -484,6 +484,9 @@ async def test_request_plan_is_additive_on_every_setup_endpoint(tmp_path, monkey
     async with browser(tmp_path, defaults=defaults) as client:
         bootstrap = (await client.get("/api/bootstrap")).json()
         assert bootstrap["request_plan"]["planned_per_target"] == 13
+        assert bootstrap["browser_default_run_limits"] is (not provided_config)
+        assert next(row for row in bootstrap["checks"] if row["id"] == "knee")["defaults"] == {
+            "concurrency": 64, "max_requests": None, "max_duration_seconds": None}
         values = bootstrap["config"]
         assert values["max_requests"] == (None if provided_config else 50000)
         assert values["max_duration_seconds"] == (None if provided_config else 7200)

@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, messagesFromValues, toolsFromValues, stackDetails, stackRowText, stackToolsText, messageType, messageExcerpt, contentText, imageCount, imagesLabel, questionChars, usesTools, MESSAGE_TYPE_LABELS, EDITOR_ORIGIN, EDITOR_CALL, EDITOR_SCHEMA, linkToolResults, answersCallValue, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, renderRequestTimings, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadPointIdentity, loadShapeLabel, loadPointLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks, answerCheckLabel} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, performanceNumber, counted, ms, date, elapsed, kneeTimeLimit, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, renderRequestTimings, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadPointIdentity, loadShapeLabel, loadPointLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks, answerCheckLabel} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -868,6 +868,7 @@ function syncInlineErrors() {
   for(const error of [...currentSettingErrors(),...currentResourceErrors()])for(const path of error.fields||[error.field||'config']){
     const {name}=state.configView==='json'?{name:'config_editor'}:settingDestination(path);messages.set(name,[...(messages.get(name)||[]),[error.msg,error.note].filter(Boolean).join(' ')]);
   }
+  for(const name of kneeLimits)if(messages.has(name))messages.set('knee_'+name,messages.get(name));
   for(const name of new Set([...(state.inlineErrorFields||[]),...messages.keys()])){
     const input=name==='config_editor'?$('#config-editor'):$(`#field-${name}`),message=$(`#field-${name}-error`);if(!input||!message)continue;
     const text=[...new Set(messages.get(name)||[])].join(' ');message.textContent=text;message.hidden=!text;
@@ -977,6 +978,7 @@ function loadSettingPath(name) {
   const path=paths.find(path=>loadFieldName(path)===name);return path?'load_test.'+path:name;
 }
 function settingPath(name) {
+  if(name.startsWith('knee_'))return name.slice(5);
   if(name.startsWith('gateway_access_identities_'))return 'targets.'+name.slice(26)+'.test_identities';
   if(name.startsWith('gateway_access_'))return 'gateway_access.'+name.slice(15);
   if(name.startsWith('scale_down_'))return 'scale_down.'+name.slice(11);
@@ -1039,6 +1041,7 @@ function renderProfileEditor(check,config) {
   }
   if(key==='scale_down')return renderScaleDownEditor(config);
   if(key==='load')return renderLoadEditor(config);
+  if(key==='knee')return renderKneeEditor(check,config);
   if(key==='multi_user')return renderMultiUserEditor(config);
   if(key==='gateway_access')return renderGatewayAccessEditor(config);
   if(key==='gateway_policy')return renderGatewayPolicyEditor(config);
@@ -1114,7 +1117,48 @@ function updateCorrectnessExecution(config) {
   const card=$('[data-test-card="correctness"]'),check=state.bootstrap.checks.find(check=>check.id==='correctness');
   if(card&&check)updateCheckRow(check,config,card);
 }
+// Only untouched browser limits follow selection. Imported, rerun and edited
+// values stay explicit even when they happen to equal the browser defaults.
+const kneeLimits=['concurrency','max_duration_seconds','max_requests'];
+function kneeLimit(config,name) {
+  return state.browserLimits?.includes(name)?null:config[name];
+}
+function markLimitEdited(name) {
+  state.browserLimits=state.browserLimits?.filter(key=>key!==name);
+}
+function applyBrowserLimits(config) {
+  for(const name of state.browserLimits||[])config[name]=config.checks.includes('knee')?null:state.bootstrap.config[name];
+}
+function kneeDefaultCap() {
+  return state.bootstrap.checks.find(check=>check.id==='knee').defaults.concurrency;
+}
+function kneeSummary(config) {
+  const limit=kneeLimit(config,'concurrency');
+  const cap=limit ?? kneeDefaultCap();
+  const targets=config.overlap_models?config.targets.length:1;
+  return `${limit==null?'Default':'Custom'} maximum: ${number(cap)} concurrent request${cap===1?'':'s'}${targets>1?` · ${number(Math.max(1,Math.floor(cap/targets)))} per endpoint`:''}`;
+}
+function renderKneeEditor(check,config) {
+  const labels=['Maximum concurrent requests','Total time limit (seconds)','Total request limit'];
+  const inputs=kneeLimits.map((name,index)=>field('knee_'+name,labels[index],kneeLimit(config,name)??check.defaults[name],{
+    type:'number',step:name==='max_duration_seconds'?'any':1,helpKey:name,hint:'',
+    placeholder:name==='concurrency'?`Default (${check.defaults.concurrency})`:'Not set',
+  }));
+  return `<p>Giraffe repeats the same requests and uses the measured throughput to choose each new concurrency level.</p>
+  <p class="hint">Edits here change Run limits for all selected checks. With no shared limit, Knee discovery defaults to ${check.defaults.concurrency} concurrent requests.</p>
+  <fieldset class="fields">${inputs.join('')}</fieldset><button type="button" class="text-button reset-test" data-action="reset-knee">Reset to default</button>`;
+}
+// The shared inputs remain the single source for validation and serialization.
+function setKneeLimit(form,name,value) {
+  const enabled=value!=='';
+  markLimitEdited(name);
+  if(name==='max_duration_seconds')form.elements.max_duration_unit.value=state.timeUnit='s';
+  form.elements[name+'_enabled'].checked=enabled;
+  toggleRunLimit(name,enabled);
+  form.elements[name].value=state.limitValues[name]=value;
+}
 function effectiveCheckSummary(check,config) {
+  if(check.id==='knee')return kneeSummary(config);
   if(check.id==='gateway_policy'){if(!config.gateway_policy)return 'Not configured · declare identities, policy and offered work';const s=gatewayPolicySettings(config);return `${s.capability} · ${s.users.length} identities · ${s.users.reduce((n,u)=>n+u.requests,0)} request cap · ${s.duration_seconds}s`;}
   if(check.id==='gateway_attribution'){const s=config.gateway_attribution;return s?.identities?.length?`${s.identities.length} identities · ${s.samples ?? 2} samples each · bounded read-only evidence`:'Not configured · select identities and an evidence endpoint in JSON';}
   if(check.id==='multi_user'){const s=multiUserSettings(config,state.bootstrap.multi_user.defaults);return `${s.levels.join(' → ')} users · ${config.concurrency==null?'No shared request ceiling':`${config.concurrency} shared request slots`} · ${s.duration_seconds}s per window · ${(s.scenarios||['repeated_requests']).map(human).join(', ')}`; }
@@ -1176,9 +1220,19 @@ function updateCheckRow(check,config,card) {
   const summary=$('[data-load-card-summary]',card);if(summary)summary.textContent=effectiveCheckSummary(check,config);
 }
 function sharedLimitsSummary(config) {
-  return [config.max_requests!=null?`${number(config.max_requests)} requests`:'Requests not set',config.max_duration_seconds!=null?(config.max_duration_seconds>=3600?`${Math.floor(config.max_duration_seconds/3600)}h ${Math.floor(config.max_duration_seconds%3600/60)}m`:elapsed(config.max_duration_seconds)):'Duration not set',config.concurrency!=null?`${number(config.concurrency)} at once`:'Simultaneous not set'].join(' · ');
+  const seconds=config.max_duration_seconds;
+  const duration=seconds==null?'Duration not set':config.checks?.includes('knee')?kneeTimeLimit(seconds):
+    seconds>=3600?`${Math.floor(seconds/3600)}h ${Math.floor(seconds%3600/60)}m`:elapsed(seconds);
+  return [config.max_requests!=null?`${number(config.max_requests)} requests`:'Requests not set',duration,config.concurrency!=null?`${number(config.concurrency)} at once`:config.checks?.includes('knee')?`Knee discovery · ${kneeSummary(config)}`:'Simultaneous not set'].join(' · ');
 }
 function updateSharedSettingsSummaries(config) {
+  const form=$('#new-run-form'),knee=state.bootstrap.checks.find(check=>check.id==='knee');
+  if(knee)for(const name of kneeLimits){
+    const input=form?.elements?.['knee_'+name];
+    if(input&&input!==document.activeElement)input.value=kneeLimit(config,name)??knee.defaults[name]??'';
+  }
+  const hint=$('#field-concurrency-hint');
+  if(hint&&config.concurrency==null)hint.textContent=config.checks.includes('knee')?`Knee discovery · ${kneeSummary(config)}`:'Not set';
   const summary=$('#run-ceilings-summary');if(summary)summary.textContent=sharedLimitsSummary(config);
 }
 function renderSharedRunSettings(config) {
@@ -1358,7 +1412,8 @@ function renderTestCard(check,config) {
   const criteriaFields=check.limit_fields.filter(name=>primaryLimits.has(name));
   const criteria=criteriaFields.map(limit).join('');
   const moreCriteria=check.limit_fields.filter(name=>!primaryLimits.has(name)).map(limit).join('');
-  const hostsQuestions=check.id===(config.checks.includes('correctness')?'correctness':config.checks.includes('load')?'load':null);
+  const hostsQuestions=check.id===questionSourceOwner(config)&&
+    (check.id!=='knee'||config.request_source==='request_pack'||config.request_pack);
   const questionSource=hostsQuestions?`<div class="catalogue-question-source"><div data-question-sharing>${renderQuestionSharing(config)}</div>${renderRequestSource(config)}</div>`:'';
   const questionExecution=check.id==='correctness'?renderCorrectnessExecution(config):'';
   const inactiveControls=check.id==='correctness'?`<div id="field-request_pack_correctness" tabindex="-1" data-pack-request-settings data-correctness-execution ${questionExecution?'':'hidden'}>${questionExecution}</div><span class="field-error" id="field-request_pack_correctness-error" hidden></span><span class="hint field-warning" id="field-request_pack_correctness-warning" hidden></span>`:'';
@@ -1814,9 +1869,12 @@ function revealCatalogueCheck(id) {
   }
   state.openTest=id;syncTestControls();
 }
+function questionSourceOwner(config) {
+  return ['correctness','load','knee'].find(id=>config.checks?.includes(id));
+}
 function revealQuestionEditor(config=state.config) {
   revealSetupStep(2);
-  revealCatalogueCheck(config.checks.includes('correctness')?'correctness':'load');
+  revealCatalogueCheck(questionSourceOwner(config)||'load');
 }
 function editProfileField(input) {
   const profile=input.closest('[data-profile-settings]');if(!profile)return;
@@ -1830,7 +1888,7 @@ function toggleTestEditor(id,close=false) {
   if(state.openTest&&!validateProfileDrafts($('#new-run-form'),state.openTest))return;
   state.openTest=close||state.openTest===id?null:id;
   syncTestControls();updateBounds();
-  if(state.openTest&&window.matchMedia?.('(min-width: 1180px)').matches)$(`#settings-${state.openTest} [data-editor-title]`)?.focus?.({preventScroll:true});
+  if(state.openTest&&(state.openTest==='knee'||window.matchMedia?.('(min-width: 1180px)').matches))$(`#settings-${state.openTest} [data-editor-title]`)?.focus?.({preventScroll:true});
   if(close)($(`[data-test-card="${id}"]`).hidden?$('[data-catalogue-filter="all"]'):$(`[data-configure-test="${id}"]`))?.focus();
 }
 function editTestField(input) {
@@ -2012,7 +2070,7 @@ function judgesReady(config) {
 }
 
 function evaluatorReadiness(config) {
-  const needed=config.request_source==='request_pack'&&(config.request_pack?.cases||[]).some(item=>item.scorer==='judge'),ready=judgesReady(config);
+  const needed=config.request_source==='request_pack'&&questionSourceOwner(config)!=='knee'&&(config.request_pack?.cases||[]).some(item=>item.scorer==='judge'),ready=judgesReady(config);
   return {needed,ready,label:needed?(ready?'Configured':'Configuration needed'):'Not needed'};
 }
 
@@ -2029,6 +2087,7 @@ function renderBuiltinQuestions(config,{expanded=false}={}) {
 }
 function renderQuestionSetupSummary(config) {
   const custom=config.request_source==='request_pack',count=config.request_pack?.cases?.length||0,readiness=evaluatorReadiness(config);
+  if(custom&&questionSourceOwner(config)==='knee')return `<p class="hint">${counted(count,'saved question')} · Answers are not graded.</p><button type="button" class="button small" data-action="manage-questions">Manage questions</button>`;
   if(!custom&&!config.checks.includes('correctness'))return '';
   const check=state.bootstrap.checks.find(check=>check.id==='correctness');
   const required=!config.checks.includes('correctness')&&config.checks.includes('load')?loadSettings(config).pass_criteria.min_correct_percent/100:limitValue(config,check,'min_correctness');
@@ -2635,9 +2694,9 @@ function validateSetupChecks() {
   if(currentSettingErrors().length){focusFirstSettingError();throw new Error(currentSettingErrors()[0].msg);}
   if(!config.checks.length){state.catalogueFilter='all';syncTestControls();$('#check-search')?.focus();throw new Error('Select at least one check before reviewing the run.');}
   readForm(false);
-  if(config.request_source==='request_pack'&&config.checks.some(id=>['correctness','load'].includes(id))){
+  if(config.request_source==='request_pack'&&questionSourceOwner(config)){
     if(!config.request_pack?.cases?.length){revealQuestionEditor(config);$('[data-action="manage-questions"]')?.focus();throw new Error('Add a question or choose built-in examples before continuing.');}
-    if(config.request_pack.cases.some(item=>item.scorer==='judge')&&!judgesReady(config)){focusSetting('judging');throw new Error('Set up the AI evaluator before reviewing questions that need an AI answer check.');}
+    if(questionSourceOwner(config)!=='knee'&&config.request_pack.cases.some(item=>item.scorer==='judge')&&!judgesReady(config)){focusSetting('judging');throw new Error('Set up the AI evaluator before reviewing questions that need an AI answer check.');}
   }
 }
 function supersedeSetupIntents(){state.setupNavigationSequence++;pendingTimeoutSetting=null;}
@@ -2672,6 +2731,7 @@ function navigateSetup(step) {
   }catch(problem){focusFirstSettingError(problem);if(error){error.textContent=problem.message;error.hidden=false;}else configError(problem);}
 }
 function setupPlanCount(plan) {
+  if(plan.request_count_label==='Unknown'&&plan.rows?.some(row=>row.id==='knee'))return 'Request count depends on measured throughput';
   if(plan.request_count_label!=null){
     const label=plan.request_count_label;
     if(label==='Unknown')return 'Requests depend on response time';
@@ -2684,19 +2744,19 @@ function setupPlanCount(plan) {
   return plan.count_kind==='exact'?`${number(plan.planned_total)} ${plan.planned_total===1?'request':'requests'} planned`:plan.count_kind==='estimate'?`About ${number(plan.planned_total)} requests`:`${number(plan.known_total)} known planned requests + adaptive checks`;
 }
 function renderReviewScope(payload) {
-  const config=payload.config,targets=config.targets || [],questionChecks=config.checks.filter(id=>['correctness','load'].includes(id)),usesQuestions=questionChecks.length>0;
+  const config=payload.config,targets=config.targets || [],questionChecks=config.checks.filter(id=>['correctness','load','knee'].includes(id)),usesQuestions=questionChecks.length>0;
   const usesPack=usesQuestions&&config.request_source==='request_pack',cases=config.request_pack?.cases || [];
-  const mixedSources=usesPack&&config.checks.some(id=>!['correctness','load','gpu'].includes(id));
-  const source=usesQuestions?(usesPack?`Your questions · ${number(cases.length)} saved ${cases.length===1?'question':'questions'}${mixedSources?` for ${questionChecks.map(catalogTitle).join(' and ')}. Other checks use generated requests.`:''}`:'Built-in examples'):'';
+  const mixedSources=usesPack&&config.checks.some(id=>!['correctness','load','knee','gpu'].includes(id));
+  const source=usesQuestions?(usesPack?`Your questions · ${number(cases.length)} saved ${cases.length===1?'question':'questions'}${mixedSources?` for ${questionChecks.map(catalogTitle).join(' and ')}. Other checks use generated requests.`:''}`:config.custom_fixtures?'Custom fixtures':'Built-in examples'):'';
   const baseline=payload.baseline_id?state.baselines.find(item=>item.id===payload.baseline_id):null;
   const comparison=payload.baseline_id?`Compare with saved run: ${baseline?.name || payload.baseline_id}`:'';
   const problems=[];
   if(targets.some(target=>!target.url?.trim()||!target.model?.trim()))problems.push({msg:'Enter an endpoint URL and model for every target.',fields:['targets.0.url','targets.0.model']});
   if(!config.checks.length)problems.push({msg:'Select at least one check.',fields:['checks']});
   if(usesPack&&!cases.length)problems.push({msg:'Add a question or choose built-in examples.',fields:['request_pack']});
-  if(usesPack&&cases.some(item=>item.scorer==='judge')&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
+  if(usesPack&&questionSourceOwner(config)!=='knee'&&cases.some(item=>item.scorer==='judge')&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
   const restart=payload.mode==='cold-start'?targets.find(target=>target.name===payload.restart_target):null;
-  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}${target.deployment?.expected_placement?`<div><dt>Placement</dt><dd>${escape(expectedPlacements[target.deployment.expected_placement])} expected · ${escape(modelServers[target.deployment.discovery]||target.deployment.discovery)}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
+  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}${target.deployment?.expected_placement?`<div><dt>Placement</dt><dd>${escape(expectedPlacements[target.deployment.expected_placement])} expected · ${escape(modelServers[target.deployment.discovery]||target.deployment.discovery)}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${config.checks.includes('knee')?`<p class="hint">Knee discovery chooses concurrency automatically. ${escape(kneeSummary(config))}.</p>`:''}${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
 }
 function browseCheckIntent(category) {
   if(!checkGroups.some(group=>group.id===category))return;
@@ -2924,7 +2984,10 @@ async function testConnection() {
   }
 }
 function renderPlanBounds(config,className='workload-bounds') {
-  return `<dl class="${className}"><div><dt>Maximum requests</dt><dd>${config.max_requests==null?'Not set':number(config.max_requests)}</dd></div><div><dt>Maximum duration</dt><dd>${config.max_duration_seconds==null?'Not set':elapsed(config.max_duration_seconds)}</dd></div><div><dt>Simultaneous limit</dt><dd>${config.concurrency==null?'Not set':number(config.concurrency)}</dd></div><div><dt>Maximum memory</dt><dd>${config.max_memory_mb===0?'Off':`${number(config.max_memory_mb)} MiB`}</dd></div></dl>`;
+  const knee=config.checks?.includes('knee');
+  const simultaneous=config.concurrency!=null?number(config.concurrency):!knee?'Not set':
+    className==='review-limits'?`${number(kneeDefaultCap())} (Knee only)`:`Knee discovery only · ${escape(kneeSummary(config))}`;
+  return `<dl class="${className}"><div><dt>Maximum requests</dt><dd>${config.max_requests==null?'Not set':number(config.max_requests)}</dd></div><div><dt>Maximum duration</dt><dd>${knee?kneeTimeLimit(config.max_duration_seconds):config.max_duration_seconds==null?'Not set':elapsed(config.max_duration_seconds)}</dd></div><div><dt>Simultaneous limit</dt><dd>${simultaneous}</dd></div><div><dt>Maximum memory</dt><dd>${config.max_memory_mb===0?'Off':`${number(config.max_memory_mb)} MiB`}</dd></div></dl>`;
 }
 function planTargetCounts(counts) {
   return Object.entries(counts).map(([target,count])=>`${target}: ${number(count)}`).join(' · ');
@@ -2972,6 +3035,7 @@ function loadPlanRequestCount(value) {
 }
 function checkPlanCount(group,config,plan) {
   if(group.id==='load'&&plan.load_test)return `${loadPlanRequestCount(plan.load_test)} · ${number(plan.load_test.configured_load_seconds)} seconds configured traffic`;
+  if(group.id==='knee')return `Automatic discovery · ${kneeSummary(config)}`;
   if(group.id==='multi_user')return `Completion-driven requests per endpoint · ${counted(group.rows.length,'user level')}`;
   const scale=group.rows.find(row=>row.id==='scale_down');
   if(scale)return `Up to ${counted(scale.effective_request_upper_bound??scale.max_requests,'request')} on ${scale.target} · up to ${number(scale.effective_duration_upper_bound??scale.max_duration_seconds)} seconds`;
@@ -3167,6 +3231,7 @@ function readForm(allowEmpty=false,{gatewayAccessDraft=null,metricsProfile=null}
   if(form.elements.retention)config.retention=form.elements.retention.value;
   if(form.elements.stream)config.stream=form.elements.stream.value==='true';
   config=configureTests(config,data,state.bootstrap.checks,{allowEmpty,allowInvalid:allowEmpty,percentageInputs:true,limits:state.bootstrap.limits});
+  if(state.config.checks.includes('knee')!==config.checks.includes('knee'))applyBrowserLimits(config);
   if(form.elements.load_patterns_concurrent_levels?.dataset.inherited==='true')data.set('load_patterns_concurrent_levels',loadSettings(config).patterns.concurrent.levels.join(', '));
   config=configureLoadTest(config,data,loadFormDefaults(config),{allowInvalid:allowEmpty,limits:state.bootstrap.limits});
   if(data.get('scale_down_target')===previousTargetName)data.set('scale_down_target',first.name);
@@ -3232,9 +3297,9 @@ async function startRun(event) {
     assertAppliedConfig();
     if(!validateRunForm(event.target))return;
     const gatewayAccessDraft={},draft=readForm(true,{gatewayAccessDraft}).config;
-    if(draft.request_source==='request_pack'&&draft.checks.some(id=>['correctness','load'].includes(id))){
+    if(draft.request_source==='request_pack'&&questionSourceOwner(draft)){
       if(!draft.request_pack?.cases?.length){revealQuestionEditor(draft);$('[data-action="manage-questions"]')?.focus();throw new Error('Add a question or choose built-in examples before testing.');}
-      if(draft.request_pack.cases.some(item=>item.scorer==='judge')&&!judgesReady(draft)){focusSetting('judging');throw new Error('Set up the AI evaluator to check questions that accept paraphrased answers.');}
+      if(questionSourceOwner(draft)!=='knee'&&draft.request_pack.cases.some(item=>item.scorer==='judge')&&!judgesReady(draft)){focusSetting('judging');throw new Error('Set up the AI evaluator to check questions that accept paraphrased answers.');}
     }
     if(currentSettingErrors().length){focusFirstSettingError();throw new Error(currentSettingErrors()[0].msg);}
     if(!currentRequestPlan())throw new Error('Wait for the current request plan before starting. If planning failed, use Retry request plan.');
@@ -3247,7 +3312,7 @@ async function startRun(event) {
     $('#start-run').textContent='Checking input preparation…';
     const result=await api('/api/runs',{method:'POST',body:JSON.stringify({...payload,api_keys:sessionAPIKeys(payload.config)})});state.config=clone(payload.config);state.config.targets[0].tokenizer=draft.targets[0].tokenizer;
     state.gatewayAccessDraft=gatewayAccessDraft;
-    if(draft.request_source==='request_pack'&&!draft.request_pack&&!draft.checks.some(id=>['correctness','load'].includes(id)))state.config.request_source=draft.request_source;
+    if(draft.request_source==='request_pack'&&!draft.request_pack&&!questionSourceOwner(draft))state.config.request_source=draft.request_source;
     setActive(result.id);if(version===state.routeVersion)location.hash=linkRun(result.id);
   }catch(error){if(version!==state.routeVersion){toast(`Run was not started: ${error.message}`);return;}focusFirstSettingError(error);const errorEl=$('#form-error');errorEl.textContent=error.message;errorEl.hidden=false;if($('#start-run')){$('#start-run').disabled=true;$('#start-run').innerHTML=`Launch ${icon('arrow')}`;}}finally{state.submitting=false;const button=$('#start-run');if(button)button.disabled=!canStartRun();}
 }
@@ -3262,6 +3327,7 @@ function runPlan(detail=state.detail) {
   return direct;
 }
 function plannedRequests(detail=state.detail) {
+  if(detail?.config?.checks?.includes('knee')||detail?.report?.manifest?.config?.checks?.includes('knee'))return null;
   const plan=runPlan(detail);if(Number.isFinite(plan?.planned_total))return plan.planned_total;
   const conditions=detail?.live_conditions || detail?.report?.conditions || Object.values(detail?.report?.observations?.targets || {}).flatMap(target=>target.conditions || []);
   return detail?.progress?.planned_total ?? (conditions.length&&conditions.every(item=>Number.isFinite(item.planned))?conditions.reduce((sum,item)=>sum+item.planned,0):null);
@@ -3320,6 +3386,14 @@ function newActiveNotice() {
 
 
 
+function renderKneeProgress(knee) {
+  if(!knee)return '';
+  const throughput=knee.throughput_rps==null||knee.throughput_concurrency==null?
+    (knee.measurements?'Throughput unavailable':'Awaiting first measurement'):
+    `Last throughput · ${performanceNumber(knee.throughput_rps)} req/s at ${number(knee.throughput_concurrency)} concurrent`;
+  return `<p class="live-progress" role="status">Knee discovery · ${escape(knee.target)} · ${counted(knee.measurements,'measurement')} collected · ${number(knee.concurrency)} concurrent · ${throughput}</p>`;
+}
+
 function renderLive() {
   cancelStopConfirmationTimer();
   state.reportRouteActive=true;
@@ -3337,10 +3411,10 @@ function renderLive() {
   const activity=runActivity(d);
   const title=d.stoppable===false?'Running from the CLI':judging?'Evaluating answers':d.state===RUN.QUEUED?'Preparing run':'Running';
   const description=judging?'Target traffic finished. Evaluating generated answers against golden answers; target measurements are frozen.':'One spot per test. Select a spot for its requests and results.';
-  const bounds=judging?[['Evaluator concurrency',c.judging?.concurrency],['Evaluation duration',elapsed(c.judging?.max_duration_seconds)],['Judge deadline',elapsed(c.judging?.request_timeout_seconds)],['Judge output cap',`${c.judging?.max_output_tokens} tokens`]]:[['Simultaneous limit',c.concurrency??'Not set'],['Maximum requests',c.max_requests??'Not set'],['Maximum duration',c.max_duration_seconds==null?'Not set':elapsed(c.max_duration_seconds)],['Request timeout',elapsed(c.request_timeout_seconds)],['Maximum output tokens',`${c.max_output_tokens} tokens`]];
+  const bounds=judging?[['Evaluator concurrency',c.judging?.concurrency],['Evaluation duration',elapsed(c.judging?.max_duration_seconds)],['Judge deadline',elapsed(c.judging?.request_timeout_seconds)],['Judge output cap',`${c.judging?.max_output_tokens} tokens`]]:[['Simultaneous limit',c.concurrency??(c.checks?.includes('knee')?'Knee discovery only · '+kneeSummary(c):'Not set')],['Maximum requests',c.max_requests??'Not set'],['Maximum duration',c.checks?.includes('knee')?kneeTimeLimit(c.max_duration_seconds):c.max_duration_seconds==null?'Not set':elapsed(c.max_duration_seconds)],['Request timeout',elapsed(c.request_timeout_seconds)],['Maximum output tokens',`${c.max_output_tokens} tokens`]];
   const activityDescription=activity==='suspended'?'Resume the CLI process from its terminal to continue.':
     activity==='no_recent_activity'?'Check the CLI terminal for progress.':null;
-  patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Live run <span class="mono">${escape(d.id)}</span></div><h1>${activity?statusLabels[activity]:p.phase==='saving_partial_report'?'Saving partial report…':stopping?'Stopping your check':title}</h1><p>${activityDescription || (stopping?'Stopping further work and saving the evidence collected so far.':description)}</p><p class="live-progress">${judging?`Evaluation calls · ${number(judgeDone)} of ${number(judgeTotal)}`:`${counts?(planned==null?`${number(counts.budget_counted)} requests counted`:`${number(counts.budget_counted)} of ~${number(planned)} planned requests`):`${planned==null?'':`~${number(planned)} planned requests · `}Request counts unavailable`} · ${elapsed(secs)} · limit ${c.max_requests==null?'not set':number(c.max_requests)}${counts?.budget_exempt?` · ${number(counts.budget_exempt)} exempt`:''}`}</p></div>${d.stoppable===false?'':`<button class="button danger" data-action="stop" aria-label="${confirmation?'Confirm stop run':'Stop run'}" ${stopping||stopPending?'disabled':''}>${icon('stop')}${stopping||stopPending?'Stopping…':confirmation?'Confirm stop':'Stop run'}</button>`}</div>
+  patchHTML($('#main'),`<div class="page-heading"><div><div class="eyebrow">Live run <span class="mono">${escape(d.id)}</span></div><h1>${activity?statusLabels[activity]:p.phase==='saving_partial_report'?'Saving partial report…':stopping?'Stopping your check':title}</h1><p>${activityDescription || (stopping?'Stopping further work and saving the evidence collected so far.':description)}</p><p class="live-progress">${judging?`Evaluation calls · ${number(judgeDone)} of ${number(judgeTotal)}`:`${counts?(planned==null?`${number(counts.budget_counted)} requests counted`:`${number(counts.budget_counted)} of ~${number(planned)} planned requests`):`${planned==null?'':`~${number(planned)} planned requests · `}Request counts unavailable`} · ${elapsed(secs)} · limit ${c.max_requests==null?'not set':number(c.max_requests)}${counts?.budget_exempt?` · ${number(counts.budget_exempt)} exempt`:''}`}</p>${renderKneeProgress(progress.knee)}</div>${d.stoppable===false?'':`<button class="button danger" data-action="stop" aria-label="${confirmation?'Confirm stop run':'Stop run'}" ${stopping||stopPending?'disabled':''}>${icon('stop')}${stopping||stopPending?'Stopping…':confirmation?'Confirm stop':'Stop run'}</button>`}</div>
   ${renderReportToolbar()}${renderPerformance()}<section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${runViewState.reportView.tab==='results'?'':'hidden'}><section class="panel check-verdict-summary"><h2>Checks & evidence</h2><p>${activity?'Checks have no final verdict yet.':'Checks are still running. Finished requests are not a passing check verdict.'}</p></section>
   ${d.live_request_summary?.evicted?`<p class="hint live-eviction-summary">${number(d.live_request_summary.evicted)} earlier requests outside the live window · ${Object.entries(d.live_request_summary.statuses||{}).map(([status,count])=>`${number(count)} ${escape(human(status))}`).join(' · ')}</p>`:''}${stopReasons.length?`<section class="notice warning live-stop-reason" role="status"><strong>Run stop reason</strong><ul>${stopReasons.map(reason=>`<li>${escape(reason)}</li>`).join('')}</ul></section>`:''}${renderScaleDownControl(d)}${renderTests(d.live_requests || [],{conditions:d.live_conditions || [],live:true})}${renderLiveLoadResults(d)}<div class="live-layout"><div><section class="panel live-state">${badge(activity || d.state)}<h2>${judging?escape(testLabel({...progress,scenario:'judging'})):escape(progress.scenario?scenarioLabel(progress):human(progress.event || (activity?'No phase recorded':'Preparing requests')))}</h2><p class="live-phase">${escape(progress.target || (c.targets || []).map(t=>t.name).join(', '))} · ${escape((c.targets || []).map(t=>t.model).join(', '))}</p>
 </section>
@@ -3938,7 +4012,7 @@ async function rerun({step=1,baseline,focusPath=null}={}){
     else toast(error.message);
     return;
   }
-  source=normalizeRateThreshold(source);
+  source=normalizeRateThreshold(source);state.browserLimits=[];
   state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
   state.returnToReview=false;
   if(step===2){state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
@@ -3958,6 +4032,7 @@ async function restoreDraft() {
   try{
     const draft=JSON.parse(sessionStorage.getItem('giraffe-draft-v1'));
     if(draft&&draft.config?.targets?.length&&sameConfig(draft.bootstrap&&normalizeRateThreshold(draft.bootstrap),normalizeRateThreshold(state.bootstrap.config))){
+      state.browserLimits=kneeLimits.filter(name=>draft.browserLimits?.includes(name));
       const gatewayAccessDraft=draft.gatewayAccessDraft || {};
       state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;rememberMetricsProfiles(state.config.targets);
     }else sessionStorage.removeItem('giraffe-draft-v1');
@@ -3966,7 +4041,7 @@ async function restoreDraft() {
 function saveDraft() {
   if(!state.bootstrap||!state.config)return;
   captureFormDraft();
-  try{sessionStorage.setItem('giraffe-draft-v1',JSON.stringify({bootstrap:state.bootstrap.config,config:state.config,gatewayAccessDraft:state.gatewayAccessDraft}));}catch{}
+  try{sessionStorage.setItem('giraffe-draft-v1',JSON.stringify({bootstrap:state.bootstrap.config,config:state.config,browserLimits:state.browserLimits,gatewayAccessDraft:state.gatewayAccessDraft}));}catch{}
 }
 function syncConfigView() {
   const dirty=hasJsonChanges();
@@ -4016,7 +4091,7 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     if(!intent.current())return;
     captureFormDraft();
     state.loadPanels={};
-    state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
+    state.browserLimits=[];state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;
     state.config.restart_target=null;
@@ -4035,7 +4110,7 @@ async function validatedSnapshot({draft=false}={}) {
   assertAppliedConfig();
   const version=state.routeVersion,revision=state.configRevision,payload=clone(readForm(draft));
   if(!draft&&payload.config.request_source==='request_pack'&&!payload.config.request_pack&&
-      !payload.config.checks.some(id=>['correctness','load'].includes(id)))payload.config.request_source='builtin';
+      !questionSourceOwner(payload.config))payload.config.request_source='builtin';
   if(!draft){
     const missing=payload.config.targets.findIndex(target=>!target.model);
     if(missing!==-1){
@@ -4119,14 +4194,22 @@ document.addEventListener('click',async(event)=>{
   if(action==='catalogue-category'){state.catalogueCategory=event.target.closest('[data-category]').dataset.category;syncTestControls();return;}
   if(action==='catalogue-filter'){state.catalogueFilter=event.target.closest('[data-catalogue-filter]').dataset.catalogueFilter;syncTestControls();return;}
   if(action==='reset-profile'){try{assertAppliedConfig();const key=event.target.closest('[data-profile]').dataset.profile;captureFormDraft();state.config[key]=null;configChanged();renderNew('custom');$(`[data-profile="${key}"]`)?.focus();}catch(error){configError(error);}return;}
-  if(action==='quick-checks'){try{assertAppliedConfig();captureFormDraft();state.config.checks=clone(state.bootstrap.config.checks);state.config.structured_json=false;state.config.metrics=false;state.config.tool_calling=false;state.catalogueFilter='selected';state.catalogueCategory='all';state.catalogueSearch='';state.openTest=null;configChanged();renderNew('custom');$('[data-catalogue-filter="selected"]')?.focus();}catch(error){configError(error);}return;}
+  if(action==='reset-knee'){
+    const form=$('#new-run-form');
+    const restore=state.bootstrap.browser_default_run_limits&&!state.config.checks.includes('knee');
+    for(const name of kneeLimits)setKneeLimit(form,name,restore?String(state.bootstrap.config[name]):'');
+    state.browserLimits=state.bootstrap.browser_default_run_limits?kneeLimits:[];
+    for(const check of state.bootstrap.checks)refreshInheritedFields(check.id,true);
+    configChanged();updateBounds();return;
+  }
+  if(action==='quick-checks'){try{assertAppliedConfig();captureFormDraft();state.config.checks=clone(state.bootstrap.config.checks);applyBrowserLimits(state.config);state.config.structured_json=false;state.config.metrics=false;state.config.tool_calling=false;state.catalogueFilter='selected';state.catalogueCategory='all';state.catalogueSearch='';state.openTest=null;configChanged();renderNew('custom');$('[data-catalogue-filter="selected"]')?.focus();}catch(error){configError(error);}return;}
   if(action==='setup-next'){navigateSetup(state.configView==='json'?state.setupStep:state.returnToReview?3:state.setupStep+1);return;}
   if(action==='setup-back'){navigateSetup(state.setupStep-1);return;}
   if(action==='test-connection'){await testConnection();return;}
   if(action==='clear-api-key'){clearAPIKey();invalidateModelDiscovery();captureFormDraft();configChanged();renderNew();$('#connection-auth').open=true;$('#new-run-form').elements.api_key.focus();return;}
   const configure=event.target.closest('[data-configure-test]')?.dataset.configureTest;
   if(configure){toggleTestEditor(configure);return;}
-  if(state.openTest&&event.target.id==='new-run-form'&&window.matchMedia?.('(min-width: 1180px)').matches){toggleTestEditor(state.openTest,true);return;}
+  if(state.openTest&&event.target.id==='new-run-form'&&(state.openTest==='knee'||window.matchMedia?.('(min-width: 1180px)').matches)){toggleTestEditor(state.openTest,true);return;}
   const closeTest=event.target.closest('[data-close-test]')?.dataset.closeTest;
   if(closeTest){toggleTestEditor(closeTest,true);return;}
   const done=event.target.closest('[data-done-test]')?.dataset.doneTest;
@@ -4179,7 +4262,7 @@ document.addEventListener('click',async(event)=>{
       const current=Number(input.value)*factor;
       if(!offered||current!==Number(field==='max_requests'?plan.request_limit:(state.requestPreview?.config||state.config).max_duration_seconds))throw new Error('The request plan changed. Review the updated budget before applying it.');
       if(Number.isFinite(budget)&&budget>current){
-        input.value=budget/factor;input.disabled=false;input.required=true;
+        markLimitEdited(field);input.value=budget/factor;input.disabled=false;input.required=true;
         state.limitValues ||= {};state.limitValues[field]=input.value;
         const enabled=form.elements[`${field}_enabled`];if(enabled)enabled.checked=true;
         configChanged();updateBounds();
@@ -4271,7 +4354,12 @@ document.addEventListener('input',event=>{if(handleSavedAnalysisEdit(event))retu
   if(event.target.name==='model')state.autoModel=null;
   if(['url','model','api_key_env','api_key','max_starting_gpu_memory_mib','gpu_devices','runtime_discovery'].includes(event.target.name))invalidateModelDiscovery();
   if(event.target.name==='tokenizer_custom')scheduleTokenizerSelection();
-  if(['max_requests','max_duration_seconds','concurrency','max_memory_mb'].includes(event.target.name)){state.limitValues ||= {};state.limitValues[event.target.name]=event.target.value;}
+  if(event.target.name?.startsWith('knee_')){
+    setKneeLimit(event.target.form,event.target.name.slice(5),event.target.value);
+    for(const check of state.bootstrap.checks)refreshInheritedFields(check.id,true);
+    configChanged();updateBounds();return;
+  }
+  if(['max_requests','max_duration_seconds','concurrency','max_memory_mb'].includes(event.target.name)){markLimitEdited(event.target.name);state.limitValues ||= {};state.limitValues[event.target.name]=event.target.value;}
   if(event.target.id==='config-editor')state.jsonDraft=event.target.value;
   if(event.target.name==='load_patterns_concurrent_levels')event.target.dataset.inherited='false';
   configChanged();$('#cli-fallback').hidden=true;
@@ -4288,8 +4376,8 @@ document.addEventListener('change',event=>{if(handleSavedAnalysisEdit(event))ret
   if(event.target.name==='session_pause_mode'){syncTestControls();updateBounds();}
   if(handleReportChange(event))return;
 
-  if(event.target.dataset?.limitToggle){toggleRunLimit(event.target.dataset.limitToggle,event.target.checked);configChanged();for(const check of state.bootstrap.checks)refreshInheritedFields(check.id,true);updateBounds();return;}
-  if(event.target.name==='max_duration_unit'){state.timeUnit=event.target.value;const input=$('#new-run-form').elements.max_duration_seconds,bounds=settingBounds('max_duration_seconds'),factor=event.target.value==='min'?60:event.target.value==='h'?3600:1;if(bounds.exclusiveMinimum!=null)input.min=String(bounds.exclusiveMinimum/factor);configChanged();updateBounds();return;}
+  if(event.target.dataset?.limitToggle){markLimitEdited(event.target.dataset.limitToggle);toggleRunLimit(event.target.dataset.limitToggle,event.target.checked);configChanged();for(const check of state.bootstrap.checks)refreshInheritedFields(check.id,true);updateBounds();return;}
+  if(event.target.name==='max_duration_unit'){markLimitEdited('max_duration_seconds');state.timeUnit=event.target.value;const input=$('#new-run-form').elements.max_duration_seconds,bounds=settingBounds('max_duration_seconds'),factor=event.target.value==='min'?60:event.target.value==='h'?3600:1;if(bounds.exclusiveMinimum!=null)input.min=String(bounds.exclusiveMinimum/factor);configChanged();updateBounds();return;}
   if(event.target.id==='connection-model-choice'){
     const input=$('#new-run-form').elements.model,value=event.target.value;
     input.value=value==='__manual__'?'':value;input.setCustomValidity('');state.autoModel=value==='__manual__'?null:value;
@@ -4363,5 +4451,5 @@ document.addEventListener('pointermove',event=>{
 window.addEventListener('hashchange',()=>{if(state.bootstrap)return route();});
 window.addEventListener('pagehide',saveDraft);
 document.addEventListener('visibilitychange',()=>applyPollMode());
-async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config.targets);state.loadPanels={};await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
+async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);state.browserLimits=bootstrap.browser_default_run_limits?kneeLimits:[];rememberMetricsProfiles(state.config.targets);state.loadPanels={};await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
 init();

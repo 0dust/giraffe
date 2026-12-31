@@ -156,7 +156,7 @@ def test_missing_read_timing_does_not_imply_old_software_or_buffering():
         assert "buffer" not in gap["action"]
 
 
-@pytest.mark.parametrize("schema", range(8, 16))
+@pytest.mark.parametrize("schema", range(8, 17))
 def test_saved_single_read_diagnosis_is_recomputed_from_request_evidence(schema):
     raw = issue_report(**{**PACE_BASE, "answer_reads": 1}).model_dump(mode="json")
     raw["performance"]["performance_schema"] = schema
