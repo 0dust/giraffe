@@ -1136,9 +1136,16 @@ that. The report therefore says "at least" for the engine hit and the tokens in
 both. The retrieved, L1 and L2 counts stay exact. vLLM's own split by source can
 still differ by less than one chunk per request.
 
-Newer LMCache versions include a partial last chunk in the L1 count. If both
-tiers had hits, a retrieval that starts later cannot then be split by tier.
-Giraffe leaves the source unavailable.
+Newer LMCache versions include a partial last chunk in the L1 count. For a
+retrieval that starts later, use [`--chunk-geometry`](lmcache-capture.md)
+to separate the tail from the full L1 chunks. For example, a hit of 1,500
+tokens with five full 256-token chunks has a 220-token L1 tail. If all five
+chunks were in L2 and the transfer skipped two of them, it retrieved 768
+tokens from L2 and 220 from L1.
+
+When a windowed model leaves the entire tail behind on a full-prompt hit,
+the API count and retrieval must agree with the last full-chunk boundary.
+Without enough evidence Giraffe keeps the split unavailable.
 
 Sometimes the API reports more cached tokens than the engine hit and there is no
 retrieval. For example, vLLM can pass a hint of 832 for a request with 992
