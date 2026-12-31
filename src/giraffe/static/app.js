@@ -2795,7 +2795,7 @@ function metricsSource(target) {
 function rememberMetricsProfiles(targets) {const target=targets?.[0];if(target)metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
 // Session memory first, then the newest run on the same source: its target with this url and model, else its agreed
 // profile, else auto-detect ('unknown' recorded there means auto-detect ran again).
-function knownMetricsProfile(target,fallback='unknown') {
+function knownMetricsProfile(target) {
   const source=metricsSource(target),url=String(target?.url || '').trim(),model=String(target?.model || '').trim();
   if(metricsProfiles.has(source))return metricsProfiles.get(source);
   for(const run of state.runs || []){
@@ -2803,7 +2803,7 @@ function knownMetricsProfile(target,fallback='unknown') {
     const exact=matches.find(past=>String(past.url || '').trim()===url&&String(past.model || '').trim()===model),profiles=new Set(matches.map(past=>past.metrics_profile || 'unknown'));
     return exact?exact.metrics_profile || 'unknown':profiles.size===1?[...profiles][0]:'unknown';
   }
-  return fallback;
+  return 'unknown';
 }
 function quickFillFor(target) {return quickFill?.source===metricsSource({url:target?.url})?quickFill:null;}
 function declaredEngine(target) {
@@ -2814,9 +2814,9 @@ function declaredEngine(target) {
 function resolvedMetricsProfile(previous,next) {
   const selected=!String(next.metrics_url || '').trim()&&quickFillFor(next);
   const sameSource=metricsSource(previous)===metricsSource(next),current=previous.metrics_profile || 'unknown';
-  // Re-entering an exporter restores its saved parser even when its address equals the server's /metrics.
+  // Restore only the exporter this pending choice displaced, not an older implicit profile in session memory.
   if(String(next.metrics_url || '').trim()&&!String(previous.metrics_url || '').trim())
-    return knownMetricsProfile(next,sameSource?current:'unknown');
+    if(quickFillFor(previous)?.exporter?.source===metricsSource(next))return quickFillFor(previous).exporter.profile;
   return selected?selected.profile:sameSource?current:knownMetricsProfile(next);
 }
 function retargetMetricsProfile(previous,next,profile=null) {
@@ -2847,7 +2847,7 @@ function useRuntimeShortcut(runtime) {
     const resolved=resolvedMetricsProfile(current,{...current,url,metrics_url:null});
     const profile=engine.quick_fill_sets_profile?engine.metrics_profiles[0]
       :engine.metrics_profiles.includes(resolved)?resolved:'unknown';
-    quickFill={source:metricsSource({url}),engine:engine.id,profile};
+    quickFill={source:metricsSource({url}),engine:engine.id,profile,exporter:quickFillFor({url})?.exporter};
     const metricsProfile=form.elements.metrics_url?.value.trim()?null:profile;
     if(!serverChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
     if(serverChanged){
@@ -4045,7 +4045,14 @@ function captureFormDraft({metricsProfile=null,remember=true}={}) {
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;if(!quickFillFor(state.config.targets?.[0]))quickFill=null;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
+  try{
+    const previous=state.config.targets?.[0],next=readForm(true,{gatewayAccessDraft,metricsProfile}).config;
+    const target=next.targets?.[0],choice=quickFillFor(target);
+    if(choice&&String(previous?.metrics_url || '').trim()&&!String(target?.metrics_url || '').trim())
+      choice.exporter={source:metricsSource(previous),profile:previous.metrics_profile || 'unknown'};
+    state.config=next;if(!choice)quickFill=null;state.gatewayAccessDraft=gatewayAccessDraft;
+    if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));
+  }catch{}
 }
 async function restoreDraft() {
   try{

@@ -552,10 +552,29 @@ assert.equal(metricsProfiles.get(metricsSource({metrics_url:exporter})),'sglang'
 typeMetrics('');assert.equal(profile(),'tensorrt-llm');
 typeMetrics(exporter);assert.equal(profile(),'sglang');
 typeMetrics('');assert.equal(profile(),'tensorrt-llm');
-// A saved run also restores the exporter when no session entry exists.
+// The displaced exporter survives eviction from the general session cache.
 metricsProfiles.clear();state.runs=[{targets:[{...state.config.targets[0],metrics_url:exporter,metrics_profile:'sglang'}]}];
 typeMetrics(exporter);assert.equal(profile(),'sglang');
 // With no remembered exporter, adding the same scrape address preserves the current parser.
-typeMetrics('');metricsProfiles.clear();state.runs=[];
+await load({url:'http://localhost:8000/v1',metrics_profile:'unknown'});
+useRuntimeShortcut('TensorRT-LLM');
 typeMetrics('http://LOCALHOST:8000/metrics');assert.equal(profile(),'tensorrt-llm');
+''')
+
+
+@pytest.mark.parametrize('repeat_shortcut', [False, True])
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_explicit_same_source_preserves_recent_profile_over_stale_memory(repeat_shortcut):
+    quick_fill_regression('const repeatShortcut=' + json.dumps(repeat_shortcut) + r'''
+const url='http://localhost:8000/v1',exporter='http://LOCALHOST:8000/metrics';
+await load({url,metrics_profile:'tensorrt-llm'});
+state.runs=[{targets:[{url,model:'m',metrics_profile:'vllm-v1'}]}];
+useRecentEndpoint(url,'m');assert.equal(profile(),'vllm-v1');
+assert.equal(metricsProfiles.get(metricsSource({url})),'tensorrt-llm');
+if(repeatShortcut)useRuntimeShortcut('vLLM');
+typeMetrics(exporter);assert.equal(profile(),'vllm-v1');
+typeMetrics('');assert.equal(profile(),'vllm-v1');
+// A different exporter still resolves its own remembered profile.
+metricsProfiles.set('http://localhost:9400/metrics','sglang');
+typeMetrics('http://localhost:9400/metrics');assert.equal(profile(),'sglang');
 ''')
