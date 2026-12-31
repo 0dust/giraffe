@@ -94,10 +94,10 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
     }
 
 
-def pack_specs(config: RunConfig) -> list[RequestSpec]:
-    if not active_pack(config):
+def pack_specs(config: RunConfig, *, knee=False) -> list[RequestSpec]:
+    if not knee and not active_pack(config):
         return []
-    consumer = "load" if "load" in config.checks else "correctness"
+    consumer = "knee" if knee else "load" if "load" in config.checks else "correctness"
     effective = config.effective_check(consumer)
     cap = effective.get("max_output_tokens", config.max_output_tokens)
     check_options = config.test_options.get(consumer)
@@ -237,16 +237,19 @@ def pack_summary(config: RunConfig) -> dict[str, Any]:
 
 
 def pack_preview(config: RunConfig) -> dict[str, Any]:
-    specs = pack_specs(config)
+    knee = "knee" in config.checks and config.request_source == "request_pack" and config.request_pack is not None
     active = active_pack(config)
+    specs = pack_specs(config, knee=knee and not active)
     cases = {case.fixture_id: case for case in config.request_pack.cases} if config.request_pack else {}
     summary = _pack_summary(config)
     planned = summary["planned_requests_per_target"]
     quotas = summary["per_target_request_quota"]
     judging = summary["judging"] | {"identity": judging_identity(config)}
     warnings = pack_warnings(config.request_pack) if config.request_pack else []
-    if config.request_source == "request_pack" and not active:
-        warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
+    if knee:
+        warnings.append("Knee discovery repeats all cases without scoring. Its adaptive requests are excluded from the pack subtotal.")
+    elif config.request_source == "request_pack" and not active:
+        warnings.append("Request pack is inactive: select Answer correctness, Knee discovery or Load test to exercise it.")
     if active:
         warnings.append(CACHE_NOTE)
         if not all(case.answer_checked for case in cases.values()):
@@ -262,8 +265,8 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         if judging["readiness_errors"]:
             warnings.append("Configure at least one judge with a name, URL and model before running judge-scored cases.")
     effective_requests = {_digest({"messages": spec.messages, **_effective(spec)}) for spec in specs}
-    return {"source": config.request_source, "active": active,
-            "consumers": [check for check in ("load", "correctness") if active and check in config.checks],
+    return {"source": config.request_source, "active": active or knee,
+            "consumers": [check for check in ("load", "correctness", "knee") if (active or knee) and check in config.checks],
             "case_count": len(cases), "scorer_counts": dict(Counter(case.scorer for case in cases.values())),
             "cases": [{"fixture_id": spec.workload["case_id"], "scorer": spec.scorer,
                        "weight": cases[spec.workload["case_id"]].weight,

@@ -8,6 +8,8 @@ export const counted = (value, label) => `${number(value)} ${label}${Number(valu
 export const ms = (value) => value == null ? '—' : `${number(value,1)} ms`;
 export const date = (value) => value ? new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '—';
 export const elapsed = (seconds) => seconds == null ? '—' : seconds < 60 ? `${number(seconds,1)}s` : `${Math.floor(seconds/60)}m ${Math.floor(seconds%60)}s`;
+// Configured limits need the original precision even when elapsed time is rounded.
+export const kneeTimeLimit = (seconds) => Number.isFinite(seconds) ? `${seconds} s` : 'Not set';
 export const duration = (run) => run.started_at && run.finished_at ? elapsed((new Date(run.finished_at)-new Date(run.started_at))/1000) : '—';
 export const human = (name) => String(name).replaceAll('_',' ').replace(/\b\w/, c=>c.toUpperCase());
 export const runPath = (id) => `/api/runs/${encodeURIComponent(id)}`;
@@ -91,22 +93,26 @@ export function performanceDisplay(metric,{seconds=false}={}) {
 export function performanceInfo(metric,key,{availability=null}={}) {
   const shared=performanceSharesAvailability(metric,availability);
   const id=`performance-info-${key}`;
-  return `<span class="performance-info-wrap"><button type="button" class="performance-info" data-performance-info="${escape(key)}" aria-label="Definition of ${escape(metric.label)}" aria-describedby="${id}" aria-expanded="false">i</button><span id="${id}" class="performance-info-popover" role="tooltip"><b>${escape(metric.label)}</b><span>${escape(metric.source||'Origin not recorded.')}</span><span>Unit: ${escape(metric.unit||'not specified')} · ${escape(!shared&&metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}.</span><span>${escape(metricStateLabel(metric.state||'not_measured'))}${!shared&&metric.reason?': '+escape(metric.reason):''}</span>${!shared&&metric.action?`<span>Next step: ${escape(metric.action)}</span>`:''}${!shared&&metric.detail?`<span>${escape(metric.detail)}</span>`:''}<span>Window: ${escape(metric.window||'selected window')} · Target: ${escape(metric.target||'selected target')}</span></span></span>`;
+  const reason=metric.full_reason||metric.reason,action=metric.full_action||metric.action;
+  const detail=metric.detail!==metric.reason&&metric.detail!==reason&&metric.detail;
+  return `<span class="performance-info-wrap"><button type="button" class="performance-info" data-performance-info="${escape(key)}" aria-label="Definition of ${escape(metric.label)}" aria-describedby="${id}" aria-expanded="false">i</button><span id="${id}" class="performance-info-popover" role="tooltip"><b>${escape(metric.label)}</b><span>${escape(metric.source||'Origin not recorded.')}</span><span>Unit: ${escape(metric.unit||'not specified')} · ${escape(!shared&&metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}.</span><span>${escape(metricStateLabel(metric.state||'not_measured'))}${!shared&&reason?': '+escape(reason):''}</span>${!shared&&action?`<span>Next step: ${escape(action)}</span>`:''}${!shared&&detail?`<span>${escape(detail)}</span>`:''}<span>Window: ${escape(metric.window||'selected window')} · Target: ${escape(metric.target||'selected target')}</span></span></span>`;
 }
 export function performanceCard(metric,key,{seconds=false,note='',emptyLabel='',availability=null}={}) {
   if(!metric)return '';
   const available=metric.value!=null,shared=performanceSharesAvailability(metric,availability),subtext=!available?[metric.reason||'',metric.display_note].filter(Boolean).join(' '):note||metric.display_note||(metric.p95!=null?`Median · P95 ${performanceNumber(metric.p95*(seconds&&metric.unit==='ms'?.001:1))} ${seconds&&metric.unit==='ms'?'s':metric.unit||''}`:available?`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'observations'}`:metric.reason||'');
-  return `<article class="performance-kpi ${available?'':'unavailable'}" data-live-key="kpi-${escape(key)}"><div class="performance-card-label"><h3>${escape(metric.label)}</h3>${performanceInfo(metric,key,{availability})}</div><strong>${emptyLabel&&!available?escape(emptyLabel):performanceDisplay(metric,{seconds})}</strong>${metric.state==='estimated'?'<span class="performance-estimate">ESTIMATE</span>':''}<span class="metric-state ${escape(metric.state)}">${escape(metricStateLabel(metric.state))}</span>${shared?'':`<p>${escape(subtext)}</p>`}${!shared&&!available&&metric.action?`<p class="performance-collect">${escape(metric.action)}</p>`:''}${!shared&&metric.partial?'<p class="performance-coverage">Partial usage / measurement coverage; known observations only.</p>':''}</article>`;
+  const overflow=!available&&!shared&&(metric.full_reason||metric.full_action);
+  const more=overflow?`<details class="performance-evidence"><summary>All reasons and next steps</summary><p>${escape(metric.full_reason||metric.reason||'')}</p>${metric.action?`<p class="performance-collect">${escape(metric.full_action||metric.action)}</p>`:''}</details>`:'';
+  return `<article class="performance-kpi ${available?'':'unavailable'}" data-live-key="kpi-${escape(key)}"><div class="performance-card-label"><h3>${escape(metric.label)}</h3>${performanceInfo(metric,key,{availability})}</div><strong>${emptyLabel&&!available?escape(emptyLabel):performanceDisplay(metric,{seconds})}</strong>${metric.state==='estimated'?'<span class="performance-estimate">ESTIMATE</span>':''}<span class="metric-state ${escape(metric.state)}">${escape(metricStateLabel(metric.state))}</span>${shared?'':`<p>${escape(subtext)}</p>`}${!shared&&!available&&metric.action?`<p class="performance-collect">${escape(metric.action)}</p>`:''}${more}${!shared&&metric.partial?'<p class="performance-coverage">Partial usage / measurement coverage; known observations only.</p>':''}</article>`;
 }
 export function performanceSharesAvailability(metric,availability) {
-  return !!availability&&!!metric&&metric.value==null&&['cause','reason','action'].every(key=>metric[key]===availability[key]);
+  return !!availability&&!!metric&&metric.value==null&&['cause','reason','full_reason','action','full_action'].every(key=>metric[key]===availability[key]);
 }
 export function performanceAvailabilityNote(rows,availability) {
-  return rows.some(metric=>performanceSharesAvailability(metric,availability))?`<p class="hint">${escape(availability.reason||'')} ${escape(availability.action||'')}</p>`:'';
+  return rows.some(metric=>performanceSharesAvailability(metric,availability))?`<p class="hint">${escape(availability.full_reason||availability.reason||'')} ${escape(availability.full_action||availability.action||'')}</p>`:'';
 }
 export function performanceMetricTable(rows,title='',availability=null,{showNote=true}={}) {
   rows=rows||[];
-  return `${title?`<h3 class="performance-table-heading">${escape(title)}</h3>`:''}${showNote?performanceAvailabilityNote(rows,availability):''}<div class="metric-table performance-metric-table"><table><thead><tr><th>Metric</th><th>Value</th><th>Definition / availability</th></tr></thead><tbody>${rows.map(metric=>{const shared=performanceSharesAvailability(metric,availability);return `<tr class="${metric.value==null?'missing':''}"><th scope="row">${escape(metric.label)}</th><td class="performance-metric-value">${performanceDisplay(metric)}${metric.state==='estimated'?'<small class="performance-estimate">ESTIMATE</small>':''}<small class="availability">${escape(metricStateLabel(metric.state))}</small></td><td>${shared?'':`${escape(metric.reason||metric.source)}${metric.reason&&metric.source?`<small>${escape(metric.source)}</small>`:''}${metric.action?`<small>Next step: ${escape(metric.action)}</small>`:''}`}<small>${escape(metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}${metric.partial?' · partial coverage':''}</small></td></tr>`;}).join('')}</tbody></table></div>`;
+  return `${title?`<h3 class="performance-table-heading">${escape(title)}</h3>`:''}${showNote?performanceAvailabilityNote(rows,availability):''}<div class="metric-table performance-metric-table"><table><thead><tr><th>Metric</th><th>Value</th><th>Definition / availability</th></tr></thead><tbody>${rows.map(metric=>{const shared=performanceSharesAvailability(metric,availability);return `<tr class="${metric.value==null?'missing':''}"><th scope="row">${escape(metric.label)}</th><td class="performance-metric-value">${performanceDisplay(metric)}${metric.state==='estimated'?'<small class="performance-estimate">ESTIMATE</small>':''}<small class="availability">${escape(metricStateLabel(metric.state))}</small></td><td>${shared?'':`${escape(metric.full_reason||metric.reason||metric.source)}${metric.reason&&metric.source?`<small>${escape(metric.source)}</small>`:''}${metric.action?`<small>Next step: ${escape(metric.full_action||metric.action)}</small>`:''}`}<small>${escape(metric.display_note||`${number(metric.sample_count)} / ${number(metric.eligible_count)} eligible ${metric.sample_unit||'samples'}`)}${metric.partial?' · partial coverage':''}</small></td></tr>`;}).join('')}</tbody></table></div>`;
 }
 export function promptSourceTable(rows) {
   if(!rows?.length)return '';
@@ -550,9 +556,9 @@ export function conditionDisplayName(condition,summary) {
   const name=prefillScenarioName(condition.id) || summary.name || condition.label || phaseName(condition.id);
   return name.replace(/\s*[·→]?\s*(?:at )?[\d,]+ (?:at once|concurrent requests?)$/i,'').replace(/\s*·\s*$/,'');
 }
-export const phaseNames={"gateway_access":"Gateway access policy","scale_down_baseline":"Scale-down baseline","scale_down_long":"Active answers during removal","scale_down_followup":"Traffic during and after removal","initial":"First request","readiness":"Readiness","warm":"Warm-up","short":"Short requests","long":"Long requests","generation":"Generation speed","context":"Long-context recall","correctness":"Answer correctness","json":"Structured JSON","sustained":"Sustained load","recovery":"Recovery check","recovery_baseline":"Recovery baseline","recovery_prime":"Recovery preparation","limits":"Output limits","stop_control":"Stop-sequence baseline","client_cancel":"Client cancellation","client_deadline":"Client deadline","backend_cancel":"Server cancellation","backend_cancel_control":"Server cancellation baseline","backend_cancel_followup":"Server cancellation follow-up","cancellation_probe":"Cancellation probes","cancellation_baseline":"Cancellation baseline","pack_control":"One request at a time","pack_loaded":"Repeat requests","request_pack":"Your questions","prefix_shared":"Shared prefix","prefix_independent":"Independent prefixes","prefix_history":"Growing conversation history","consistency":"Repeated-request consistency","judging":"AI evaluation","connection":"Connection","deadline_probe":"Client deadline","gateway_attribution":"Gateway usage attribution"};
+export const phaseNames={"knee":"Knee discovery","gateway_access":"Gateway access policy","scale_down_baseline":"Scale-down baseline","scale_down_long":"Active answers during removal","scale_down_followup":"Traffic during and after removal","initial":"First request","readiness":"Readiness","warm":"Warm-up","short":"Short requests","long":"Long requests","generation":"Generation speed","context":"Long-context recall","correctness":"Answer correctness","json":"Structured JSON","sustained":"Sustained load","recovery":"Recovery check","recovery_baseline":"Recovery baseline","recovery_prime":"Recovery preparation","limits":"Output limits","stop_control":"Stop-sequence baseline","client_cancel":"Client cancellation","client_deadline":"Client deadline","backend_cancel":"Server cancellation","backend_cancel_control":"Server cancellation baseline","backend_cancel_followup":"Server cancellation follow-up","cancellation_probe":"Cancellation probes","cancellation_baseline":"Cancellation baseline","pack_control":"One request at a time","pack_loaded":"Repeat requests","request_pack":"Your questions","prefix_shared":"Shared prefix","prefix_independent":"Independent prefixes","prefix_history":"Growing conversation history","consistency":"Repeated-request consistency","judging":"AI evaluation","connection":"Connection","deadline_probe":"Client deadline","gateway_attribution":"Gateway usage attribution"};
 export const phasePurposes={"access":"Checks that the server is reachable and can answer a request.","serving":"Checks that the server returns valid answers reliably.","generation":"Measures how quickly the server generates an answer.","context":"Checks whether the model can recall facts from a long input.","correctness":"Checks answers against the expected answers for different questions.","json":"Checks whether answers follow the required JSON structure.","recovery":"Checks whether normal answers return after sustained heavy traffic.","cancellation":"Checks request limits, cancellation, and the server's ability to keep serving afterwards.","prefix":"Compares serving behavior when requests share an input prefix or use independent prefixes.","prefill":"Measures the engine-reported prompt processing rate at each prompt length, with a fresh opening line and with an exact repeat.","consistency":"Checks whether repeated copies of each prompt produce consistent answers under load.","sessions":"Checks whether answers stay correct as conversation history grows across turns.","tools":"Checks whether the model selects tools and uses their results correctly.","judging":"Asks an AI evaluator to check a recorded answer against its expected answer."};
-export const phaseChecks={"initial":"access","readiness":"access","warm":"serving","short":"serving","long":"serving","generation":"generation","context":"context","correctness":"correctness","json":"json","sustained":"recovery","recovery":"recovery","recovery_baseline":"recovery","recovery_prime":"recovery","limits":"cancellation","stop_control":"cancellation","client_cancel":"cancellation","client_deadline":"cancellation","backend_cancel":"cancellation","backend_cancel_control":"cancellation","backend_cancel_followup":"cancellation","cancellation_probe":"cancellation","cancellation_baseline":"cancellation","pack_control":"correctness","pack_loaded":"correctness","request_pack":"correctness","prefix_shared":"prefix","prefix_independent":"prefix","prefix_history":"prefix","consistency":"consistency","judging":"judging","connection":"access","deadline_probe":"cancellation"};
+export const phaseChecks={"knee":"knee","initial":"access","readiness":"access","warm":"serving","short":"serving","long":"serving","generation":"generation","context":"context","correctness":"correctness","json":"json","sustained":"recovery","recovery":"recovery","recovery_baseline":"recovery","recovery_prime":"recovery","limits":"cancellation","stop_control":"cancellation","client_cancel":"cancellation","client_deadline":"cancellation","backend_cancel":"cancellation","backend_cancel_control":"cancellation","backend_cancel_followup":"cancellation","cancellation_probe":"cancellation","cancellation_baseline":"cancellation","pack_control":"correctness","pack_loaded":"correctness","request_pack":"correctness","prefix_shared":"prefix","prefix_independent":"prefix","prefix_history":"prefix","consistency":"consistency","judging":"judging","connection":"access","deadline_probe":"cancellation"};
 export const plainName=value=>String(value).replaceAll('_',' ').replaceAll('-',' ').toLowerCase().replace(/^./,c=>c.toUpperCase());
 export function phaseName(id,workload={}) {
   const comparison=/^load_primary_interference_c(\d+)\.(baseline|probe)(?:\.|$)/.exec(String(id));
@@ -608,8 +614,15 @@ export function renderRequestTimings(record,baseline) {
   const target=baseline?.targets?.find(item=>item.target===record.target);
   const match=duration!=null&&Array.isArray(target?.request_timings)&&target.request_timings.find(item=>item?.request_id===record.id);
   const hint=(description,measurement)=>[description,baseline&&`Baseline comparison · ${requestTimingChange(measurement)}`].filter(Boolean).join(' · ');
+  const pair=record.service_timing;
+  const services=pair?.source==='litellm.openai_headers'&&pair.scope==='non_streaming_response'
+    &&[pair.gateway_overhead_ms,pair.provider_processing_ms].every(value=>finitePerformance(value)&&value>=0)
+    ?metric('Gateway overhead',requestMilliseconds(pair.gateway_overhead_ms),'Reported by LiteLLM for this response')
+      +metric('Model server processing',requestMilliseconds(pair.provider_processing_ms),'Provider API time. Any remaining wait is unattributed.')
+    :'';
   return metric('Time to first answer',requestMilliseconds(record.first_output_ms),hint('First answer observed by the client',match?.first_output_ms))
-    +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms));
+    +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms))
+    +services;
 }
 export function renderRequestTermination(record) {
   const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',server_shutdown:'Stopped by shutdown',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};
@@ -619,7 +632,7 @@ export function renderRequestTermination(record) {
 }
 export const checkGroups=[
   {id:'answers',title:'Answers',blurb:'Is the output right?',checks:['access','serving','correctness','json','context','tools']},
-  {id:'speed',title:'Speed & load',blurb:'How fast, and under how much load?',checks:['first_output','generation','prefill','load','multi_user']},
+  {id:'speed',title:'Speed & load',blurb:'How fast, and under how much load?',checks:['first_output','generation','prefill','load','knee','multi_user']},
   {id:'reliability',title:'Reliability',blurb:'Does it hold up over time?',checks:['recovery','sessions','consistency','scale_down']},
   {id:'server',title:'Diagnostics',blurb:'Evidence from the server itself.',checks:['cancellation','prefix','gpu','gateway_access','gateway_attribution','gateway_policy']},
 ];
@@ -630,6 +643,7 @@ export const checkGuide={
   multi_user:{name:'Multi-user',purpose:'See which users become slow or fail while sharing one endpoint.',sends:'Repeated user work, matched noisy neighbors or selected-user cancellation; all share the request limits.',shows:'Per-user delivery and qualified interference or cancellation observations.'},
   scale_down:{name:'Scale-down continuity',purpose:'Observe active answers during an external replica removal.',sends:'A long streaming cohort and bounded follow-up traffic.',shows:'Client-visible continuity, backend drain semantics and remaining capacity separately.',needs:'Streaming, at least two replicas, and read-only lifecycle evidence'},
   load:{name:'Load test',purpose:'Workloads, request rates and bursts in one place.',sends:'Selected workloads under maintained concurrency, arrivals and bursts.',shows:'Delivery, per-response criteria and highest tested accepted load.'},
+  knee:{name:'Knee discovery',purpose:'Automatically find where more concurrent requests stop improving throughput.',sends:'The same workload at concurrency levels chosen from earlier measurements.',shows:'Throughput, latency and errors at each level, with a knee estimate when the measurements support one.'},
   access:{name:'Endpoint response',purpose:'Can this endpoint return an answer?',sends:'One short generated request, shared with timing checks.',shows:'Whether the endpoint, authentication and model produce a valid answer.'},
   serving:{name:'Response validity',purpose:'Look for errors, empty answers and broken streams.',help:'Checks for errors, empty answers and broken streams. Wrong answers are checked separately. Some failures from other tests also count.'},
   correctness:{name:'Answer correctness',purpose:'Compare model answers with the answers you expect.',help:'Built-in mode repeats known questions. My questions runs an individual-question pass and the applicable repeated traffic. Missing scores can make the result inconclusive.'},
@@ -1023,7 +1037,7 @@ function conditionLimits(view) {
   const p=view.condition.parameters || {},config=source.detail?.config || reportConfig(source.detail?.report || {});
   const timeout=p.request_timeout_seconds ?? view.summary.request_timeout_seconds;
   const duration=p.duration_seconds ?? p.window_seconds ?? view.summary.duration_seconds;
-  return [timeout!=null?`Request timeout: ${elapsed(timeout)}`:'Request timeout: not recorded',duration!=null?`Send new requests for: ${elapsed(duration)}`:'',config.max_duration_seconds!=null?`Maximum duration: ${elapsed(config.max_duration_seconds)}`:''].filter(Boolean).join(' · ');
+  return [timeout!=null?`Request timeout: ${elapsed(timeout)}`:'Request timeout: not recorded',duration!=null?`Send new requests for: ${elapsed(duration)}`:'',config.max_duration_seconds!=null?`Maximum duration: ${config.checks?.includes('knee')?kneeTimeLimit(config.max_duration_seconds):elapsed(config.max_duration_seconds)}`:''].filter(Boolean).join(' · ');
 }
 function conditionInfo(record,report=source.detail?.report,includeLive=true) {
   const scenario=record.scenario || record.condition_id || 'requests',workload={...record.workload};
@@ -1038,7 +1052,8 @@ function testLabel(record,report){return conditionInfo(record,report).label;}
 function scenarioLabel(record,report) {
   const label=testLabel(record,report),scenario=String(record.scenario || '');let detail='';
   const mixed=/^mixed_(short|heavy)_/.exec(scenario),turn=/_turn(\d+)$/.exec(scenario),prompt=/^consistency_.+_p(\d+)$/.exec(scenario);
-  if(mixed)detail=mixed[1]==='short'?'short request':'heavy partner';
+  if(scenario==='knee'&&record.workload?.concurrency)detail=counted(record.workload.concurrency,'concurrent request');
+  else if(mixed)detail=mixed[1]==='short'?'short request':'heavy partner';
   else if(turn&&/^(session|tools)_/.test(scenario))detail=`turn ${Number(turn[1])+1}`;
   else if(prompt)detail=`prompt ${Number(prompt[1])+1}`;
   return detail?`${label} · ${detail}`:label;
@@ -1401,6 +1416,43 @@ function renderInlineAnswer(record,report,{loading=true}={}) {
   const error=viewState.findingEvidence.id===source.detail?.id?viewState.findingEvidence.errors.get(record.id):null;
   return error?`<span class="hint">${escape(error)}</span>`:loading?'<span class="hint">Loading expected and received answers…</span>':`<button class="text-button" data-request="${escape(record.id)}">Open request</button>`;
 }
+function renderKneeResults(check) {
+  const m=check.metrics;
+  if(!Array.isArray(m?.points))return '';
+  const estimate=check.status==='pass'?m.knee:null;
+  const points=m.points.filter(p=>!p.superseded&&finitePerformance(p.concurrency)&&finitePerformance(p.throughput_rps))
+    .sort((a,b)=>a.concurrency-b.concurrency);
+  let chart='';
+  if(points.length){
+    const axes=performanceAxes(0,points.at(-1).concurrency,Math.max(...points.map(p=>p.throughput_rps)),{
+      xlabel:'Requested concurrency',ylabel:'Valid completions/s',integerX:true,width:500});
+    const xy=p=>[axes.sx(p.concurrency),axes.sy(p.throughput_rps)];
+    const line=points.filter(p=>p.complete).map(p=>xy(p).join(',')).join(' ');
+    const markers=points.map(p=>{
+      const [x,y]=xy(p),knee=p.concurrency===estimate;
+      const label=knee?`<line x1="${x}" y1="${y}" x2="${x}" y2="${axes.bottom}" stroke="var(--accent)" stroke-dasharray="4 4"/>
+        <text x="${x+10}" y="${y+24}" style="fill:var(--accent)">Knee · ${number(estimate)}</text>`:'';
+      return `${label}<circle cx="${x}" cy="${y}" r="${knee?6:3.5}" fill="${p.complete?'var(--accent)':'var(--surface)'}" stroke="var(--accent)"><title>${number(p.concurrency)} concurrent · ${performanceNumber(p.throughput_rps)} req/s${knee?' · estimated knee':p.complete?'':' · partial'}</title></circle>`;
+    }).join('');
+    chart=`<svg class="performance-chart" viewBox="0 0 ${axes.width} 292" role="img" aria-label="Throughput by requested concurrency. Values are listed below.">
+      ${axes.html}<polyline points="${line}" fill="none" stroke="var(--accent)" stroke-width="2"/>${markers}</svg>`;
+  }
+  const columns=['Requested','Mean / peak in flight','Valid req/s','Latency p95','Valid / sent','Errors','Time (s)'];
+  const rows=m.points.map(p=>{
+    const cells=[number(p.concurrency)+(p.superseded?' · Superseded':p.concurrency===estimate?' · Knee':p.complete?'':' · Partial'),
+      `${performanceNumber(p.average_concurrency)} / ${number(p.peak_concurrency)}`,performanceNumber(p.throughput_rps),
+      ms(p.p95_ms),`${number(p.completed)} / ${number(p.sent)}`,number(p.errors),performanceNumber(p.seconds)];
+    return `<tr>${cells.map((value,i)=>`<td data-label="${columns[i]}">${value}</td>`).join('')}</tr>`;
+  }).join('');
+  const range=m.tested_range?.length?[...new Set(m.tested_range)].map(n=>number(n)).join('–'):'None';
+  return `<section class="knee-results"><h3>${estimate==null?'No knee established':`Estimated knee · ${number(estimate)} concurrent requests`}</h3>
+    <p>Discovery ended · ${escape(m.stop_reason)}</p>
+    <p class="hint">Tested concurrency · ${range} · Maximum per endpoint · ${number(m.cap)}<br>
+    Total time limit · ${kneeTimeLimit(m.max_duration_seconds)} · Total request limit · ${m.max_requests==null?'Not set':number(m.max_requests)}</p>
+    ${chart}${rows?`<div class="metric-table"><table aria-label="Knee measurements in execution order"><thead><tr>${columns.map(c=>`<th scope="col">${c}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="hint">Measurements in execution order. Throughput includes time for outstanding requests to finish. The knee estimates where throughput levels off. Higher concurrency may still succeed with longer waits.</p>`:''}</section>`;
+}
+
 function renderCheck(check,report) {
   if(check.id==='scale_down')return renderScaleDownResults(check,report);
   const m=check.metrics || {},config=reportConfig(report),recordedLimits=report.manifest?.effective_checks?.[check.id]?.limits;
@@ -1436,7 +1488,7 @@ function renderCheck(check,report) {
     metrics.push(metric('Completed responses',`${m.completed ?? 0} / ${m.attempted ?? 0}`,'Completion and correctness are distinct'));
     if(check.id==='context')metrics.push(metric('Longest measured input',m.observed_max_input_tokens==null?'Not reported':`${number(m.observed_max_input_tokens)} tokens`,`Declared context: ${number(m.declared_context_limit)} tokens`));
     else metrics.push(metric('Response time · p95',ms(m.p95_ms),`${m.completed ?? 0} valid completions`));
-  }else if(!['multi_user','gateway_policy','prefill','placement'].includes(check.id)){
+  }else if(!['multi_user','gateway_policy','prefill','placement','knee'].includes(check.id)){
     metrics.push(metric('Requests completed',`${m.completed ?? 0} / ${m.attempted ?? 0}`,`${m.failed ?? 0} failed · ${m.timed_out ?? 0} timed out`));
     if(check.id==='first_output'){metrics.push(metric('Warmed first output · p95',ms(m.first_output_p95_ms),timingLimit('first_output_ms','No acceptance limit set')));metrics.push(metric('Initial first output',ms(m.initial?.first_output_p50_ms),'Recorded separately from warmed samples'));}
     else {metrics.push(metric('Response time · p95',ms(m.p95_ms),timingLimit('latency_ms','No response-time limit set')));metrics.push(metric('Longest stream pause',ms(m.max_stream_gap_ms),timingLimit('stream_gap_ms','No stream-pause limit set')));}
@@ -1455,10 +1507,10 @@ function renderCheck(check,report) {
     if(current)metrics.push(metric('Generation pace · slowest (estimate)',m.generation_tokens_per_second_min==null?'Unmeasured':`${number(m.generation_tokens_per_second_min,1)} tok/s`,limits.min_output_tokens_per_second?`Every measurable request must reach ${limits.min_output_tokens_per_second} tok/s`:'No minimum generation rate set'));
     metrics.push(metric('End-to-end output rate · median',m.output_tokens_per_second_p50==null?'Not reported':`${number(m.output_tokens_per_second_p50,1)} tok/s`,current?'Includes waiting for first output; separate from generation pace':'Older report: the output-rate limit used this end-to-end definition'));
   }
-  const extras=Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill','reply_overlap'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
+  const extras=check.id==='knee'?{}:Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill','reply_overlap'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
   return `<div class="check-detail-head"><div class="check-detail-heading"><h2>${escape(checkGuide[check.id]?.name || check.title)}</h2>${badge(check.status)}</div><p>${escape(check.summary)}</p>${!check.required?'<p class="hint">Optional check</p>':''}</div>
   ${check.id==='cancellation'&&check.status!=='skipped'?renderCancellationResults(m):''}
-  ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(['prefill','placement'].includes(check.id)?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
+  ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(['prefill','placement','knee'].includes(check.id)?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
   ${check.id==='cancellation'&&m.backend_cancellation?.attempted>0?`<div class="notice" style="margin:20px 24px 0">${escape(m.backend_cancellation.summary)}${m.backend_cancellation.followup_summary?` ${escape(m.backend_cancellation.followup_summary)}`:''} Physical device memory reclamation is not measured.</div>`:''}
   ${check.id==='recovery'?`<div class="notice" style="margin:20px 24px 0">Sustained traffic was configured for ${number(config.sustained_seconds,1)} seconds. Results describe this bounded observation period.</div>`:''}
   ${m.logprobs?renderLogprobResults(m.logprobs):''}
@@ -2121,7 +2173,7 @@ function observePerformanceCharts() {
 }
 function performanceDistributions(summary,keys,title,{showNote=true}={}) {
   const rows=keys.map(key=>summary.distributions?.[key]).filter(Boolean);
-  return `<details class="performance-distributions"><summary>${escape(title)}</summary><p class="hint">${escape(selectedPerformance().data?.percentile_convention||'Percentile convention was not recorded.')}</p>${showNote?performanceAvailabilityNote(rows,summary.availability):''}<div class="performance-distribution-scroll"><table><thead><tr><th>Metric / unit</th><th>n</th>${['Mean','Min','Median','P90','P95','P99','Max'].map(label=>`<th>${label}</th>`).join('')}</tr></thead><tbody>${rows.map(metric=>{const value=metric.value;const shared=performanceSharesAvailability(metric,summary.availability);return `<tr><th scope="row">${escape(metric.label)}<small>${escape(metric.unit)} · ${escape(metric.source)}</small></th>${value?`<td>${number(value.n)}</td>${['mean','min','median','p90','p95','p99','max'].map(key=>`<td>${performanceNumber(value[key])}</td>`).join('')}`:`<td colspan="8">— · ${escape(metricStateLabel(metric.state))}${shared?'':`. ${escape(metric.reason||'')} ${escape(metric.action||'')}`}</td>`}</tr>`;}).join('')||'<tr><td colspan="9">No distributions were recorded for this scope.</td></tr>'}</tbody></table></div></details>`;
+  return `<details class="performance-distributions"><summary>${escape(title)}</summary><p class="hint">${escape(selectedPerformance().data?.percentile_convention||'Percentile convention was not recorded.')}</p>${showNote?performanceAvailabilityNote(rows,summary.availability):''}<div class="performance-distribution-scroll"><table><thead><tr><th>Metric / unit</th><th>n</th>${['Mean','Min','Median','P90','P95','P99','Max'].map(label=>`<th>${label}</th>`).join('')}</tr></thead><tbody>${rows.map(metric=>{const value=metric.value;const shared=performanceSharesAvailability(metric,summary.availability);return `<tr><th scope="row">${escape(metric.label)}<small>${escape(metric.unit)} · ${escape(metric.source)}</small></th>${value?`<td>${number(value.n)}</td>${['mean','min','median','p90','p95','p99','max'].map(key=>`<td>${performanceNumber(value[key])}</td>`).join('')}`:`<td colspan="8">— · ${escape(metricStateLabel(metric.state))}${shared?'':`. ${escape(metric.full_reason||metric.reason||'')} ${escape(metric.full_action||metric.action||'')}`}</td>`}</tr>`;}).join('')||'<tr><td colspan="9">No distributions were recorded for this scope.</td></tr>'}</tbody></table></div></details>`;
 }
 // Whole-run measurements per scenario (the window selection does not apply).
 function renderScenarioMeasurements(report) {
@@ -2288,7 +2340,7 @@ function handlePerformanceChange(event) {
 }
 // Client TTFT is first useful output by definition when the window had no reasoning (same_value_as in performance.py).
 function sameValueAs(metrics,key) {
-  if(key!=='client_ttft'||metrics?.first_reasoning?.state!=='not_applicable')return null;
+  if(key!=='client_ttft'||metrics?.first_reasoning?.state!=='not_applicable'||metrics.first_reasoning.partial)return null;
   const value=metrics?.client_ttft?.value;
   return value!=null&&value===metrics?.first_useful_output?.value?'first useful output':null;
 }
@@ -2442,7 +2494,7 @@ function renderChecks(report) {
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
     const reason=shortReason(c.summary);
-    return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${renderReplyOverlap(c,key)}${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
+    return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${renderReplyOverlap(c,key)}${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${c.id==='knee'?renderKneeResults(c):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
   };
   const available=checkGroups.flatMap(group=>group.checks).filter(id=>!source.bootstrap?.checks||source.bootstrap.checks.some(check=>check.id===id));
   const configured=reportConfig(report).checks;

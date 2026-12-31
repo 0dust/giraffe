@@ -40,7 +40,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "reasoning_off",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
     "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
-    "load_point", "workload"})
+    "load_point", "workload", "service_timing"})
 # Run metadata written after report.json is final (cleanup, keep, size, memory of
 # the export itself, warnings about later files). A stable detail leaves it out.
 VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup", "activity")

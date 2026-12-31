@@ -81,7 +81,9 @@ def _rate(record: RequestRecord) -> float | None:
 def _groups(records: list[RequestRecord], target: str) -> dict[tuple[str, str], list[RequestRecord]]:
     groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
     for record in records:
-        if record.identity is not None or "prefill" in record.check_ids:
+        # Adaptive runs can visit different levels. Pooling their requests
+        # would compare different concurrency mixes as if they were identical.
+        if record.identity is not None or "prefill" in record.check_ids or "knee" in record.check_ids:
             continue
         if (record.target == target and (record.traffic_rate_rps is None or "multi_user" in record.check_ids)
                 and record.scenario not in {"client_cancel", "client_deadline", "sglang_cancel", "backend_cancel"}):
@@ -4033,6 +4035,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         covered.difference_update(row["check"] for row in rows
                                   if row["check"] in SHARED_BASELINE_EXCLUDED_WORKLOADS
                                   and row["status"] == "inconclusive")
+        if "knee" in selected_checks:
+            selected_checks.remove("knee")
+            _comparison_reason(target_reasons, target_details,
+                               "Knee discovery is excluded from baseline comparisons because "
+                               "adaptive runs can measure different concurrency levels.",
+                               "knee_unsupported")
         missing_checks = sorted(selected_checks - covered)
         load_failures = [row for row in (load_tests or {}).get("points", []) if row["status"] == "fail"]
         point_count = sum(row["status"] in {"pass", "fail"}

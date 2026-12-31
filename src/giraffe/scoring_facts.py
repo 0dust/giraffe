@@ -213,4 +213,4 @@ def scoring_gap(f, check):
                   actions.get(category, "Check the judge endpoint and credentials (judging.judges), then rerun."))
     else:
         result = table[cause]
-    return Explanation(*result, phase="judging")
+    return Explanation(*result)

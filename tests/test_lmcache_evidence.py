@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from giraffe.lmcache_evidence import LOOKUP, MAX_LINE, RETRIEVE, attach_lmcache_events
+from giraffe.lmcache_evidence import GEOMETRY, LOOKUP, MAX_LINE, RETRIEVE, attach_lmcache_events
 from giraffe.performance import build_performance
 from tests.test_performance import record, report
 
@@ -64,6 +64,94 @@ def test_retrieval_and_lookup_are_not_added_twice(tmp_path, cached, args, expect
     data = attach(value, tmp_path, events(**args))
     assert data["0"] == shown(*expected)
     assert build_performance(value)["targets"][0]["request_series"][0]["lmcache_restore"] == data["0"]
+
+
+def with_geometry(rows, count, size=256):
+    lookup = rows[0]
+    lookup["meta"]["found_count"] = count
+    return [dict(type=GEOMETRY, session=lookup["session"], ts=lookup["ts"] - .01,
+                 meta={"chunk_size": size}), *rows]
+
+
+@pytest.mark.parametrize("covered, l1, l2, transfer, expected", [
+    # A100, 256-token chunks. The transfer skipped the first two L2 chunks.
+    (0, 220, 1280, 988, (512, 988, 0, 220, 768, True)),
+    (0, 732, 768, 988, (512, 988, 0, 220, 768, True)),
+    (256, 476, 768, 988, (512, 988, 0, 220, 768, True)),
+    (0, 220, 1280, 220, (1280, 220, 0, 220, 0, True)),
+])
+def test_mixed_tail_after_prefix_growth(tmp_path, covered, l1, l2, transfer, expected):
+    value, rows = request(1500, 1500, engine=covered, covered=covered, l1=l1, l2=l2,
+                          retrieved=transfer, boundary=1500)
+    assert attach(value, tmp_path, with_geometry(rows, 5))["0"] == shown(*expected)
+
+
+@pytest.mark.parametrize("case", ["mixed", "window", "ordinary"])
+def test_missing_size_ignores_unrelated_lookup_metadata(tmp_path, case):
+    if case == "mixed":
+        value, rows = request(1500, 1500, engine=0, covered=0, l1=220, l2=1280,
+                              retrieved=988, boundary=1500)
+    elif case == "window":
+        value, rows = request(1025, 1024, engine=0, covered=0, l1=1025, retrieved=1024,
+                              boundary=1025)
+    else:
+        value, rows = run(), events()
+    attach(value, tmp_path, rows)
+    baseline = value.observations["targets"]["t"]["lmcache_restore"]
+    # Older logs can carry unrelated mp.lookup rows with no usable size.
+    detail = dict(type=GEOMETRY, session=rows[0]["session"], ts=rows[0]["ts"] + .001,
+                  meta={"token_ids": [7], "chunk_hashes": ["secret-payload"]})
+    attach(value, tmp_path, [detail, *rows])
+    assert value.observations["targets"]["t"]["lmcache_restore"] == baseline
+
+
+@pytest.mark.parametrize("count", [None, 0, -1, True, 5.0, 4, 6, 1500])
+def test_mixed_tail_needs_a_consistent_chunk_count(tmp_path, count):
+    value, rows = request(1500, 1500, engine=0, covered=0, l1=220, l2=1280,
+                          retrieved=988, boundary=1500)
+    assert not attach(value, tmp_path, with_geometry(rows, count))
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 255, 128, "256", [], {}])
+def test_invalid_chunk_geometry(tmp_path, size):
+    value, rows = request(1500, 1500, engine=0, covered=0, l1=220, l2=1280,
+                          retrieved=988, boundary=1500)
+    assert not attach(value, tmp_path, with_geometry(rows, 5, size))
+
+
+@pytest.mark.parametrize("prompt", [1025, 1089])
+def test_windowed_full_hit_leaves_a_tail(tmp_path, prompt):
+    value, rows = request(prompt, 1024, engine=0, covered=0, l1=prompt, retrieved=1024,
+                          boundary=prompt)
+    assert not attach(value, tmp_path, rows)
+    assert attach(value, tmp_path, with_geometry(rows, 4))["0"] == shown(0, 1024, 0, 1024, 0)
+
+
+@pytest.mark.parametrize("prompt,cached,l1,l2,retrieved", [
+    (1500, 1500, 732, 768, 986),  # starts inside a chunk
+    (1500, 1500, 731, 769, 988),  # L2 cannot supply part of a chunk
+    (1500, 1500, 732, 768, 218),  # shorter than the tail
+    (1600, 1280, 732, 768, 1280),  # no full-prompt hit
+    (1280, 1280, 732, 768, 1280),  # lookup past the prompt
+])
+def test_geometry_cannot_rescue_conflicting_counts(tmp_path, prompt, cached, l1, l2, retrieved):
+    value, rows = request(prompt, cached, engine=0, covered=0, l1=l1, l2=l2,
+                          retrieved=retrieved, boundary=1500)
+    assert not attach(value, tmp_path, with_geometry(rows, 5))
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "late", "another_session"])
+def test_geometry_must_belong_to_this_lookup(tmp_path, invalid):
+    value, rows = request(1500, 1500, engine=0, covered=0, l1=220, l2=1280,
+                          retrieved=988, boundary=1500)
+    rows = with_geometry(rows, 5)
+    if invalid == "duplicate":
+        rows.append(rows[0])
+    elif invalid == "late":
+        rows[0]["ts"] = rows[1]["ts"] + .005
+    else:
+        rows[0]["session"] = "other"
+    assert not attach(value, tmp_path, rows)
 
 
 @pytest.mark.parametrize("prompt, cached, counts, expected", [

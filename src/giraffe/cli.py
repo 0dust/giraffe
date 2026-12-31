@@ -783,9 +783,14 @@ def _main(argv: list[str] | None = None) -> int:
                 print("Configuration preview. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
                 print("Checks: " + ", ".join(config.checks))
+                if "knee" in config.checks:
+                    row = next(row for row in plan["rows"] if row["id"] == "knee")
+                    print(f"{row['title']} · {row['summary']} Request count and duration are adaptive.")
+                    duration = config.max_duration_seconds
+                    print("Maximum duration: " + (f"{duration:g} s" if duration is not None else "Not set"))
                 if counts := plan.get("known_target_counts"):
                     print("Known requests by target: " + ", ".join(f"{name}: {count:,}" for name, count in counts.items()))
-                else:
+                elif plan["known_per_target"] or "knee" not in config.checks:
                     print(f"Known requests per target: {plan['known_per_target']:,}")
                 print(f"Maximum requests: {format(config.max_requests, ',') if config.max_requests is not None else 'Not set'}")
                 for warning in plan["warnings"]:

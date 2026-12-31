@@ -26,7 +26,7 @@ from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition, an explanation or a name it quotes changes: stored summaries of another
 # version are recomputed.
-PERFORMANCE_SCHEMA = 10
+PERFORMANCE_SCHEMA = 17
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -121,7 +121,7 @@ def completion_buckets(records, start_ms, end_ms):
             "partial_bucket_disclosure": "Final bucket uses its actual duration; counts are not requests/s."}
 
 
-_PERFORMANCE_CHECKS = {"load", "sessions", "multi_user"}
+_PERFORMANCE_CHECKS = {"load", "knee", "sessions", "multi_user"}
 
 # Stored explanations quote workload names and are not renamed here, so a rename also bumps PERFORMANCE_SCHEMA.
 _FORMER_CHECK_NAMES = {
@@ -196,6 +196,9 @@ def _cohort(record):
     """
     from .conditions import condition_for
 
+    if "knee" in record.check_ids:
+        # All adaptive levels form one curve for this target and request mix.
+        return "knee"
     if "multi_user" in record.check_ids and record.workload.get("window_id"):
         return str(record.workload["window_id"])
     point = record.load_point or {}
@@ -229,6 +232,8 @@ def _cohort_label(group, observation):
     point = first.load_point or {}
     check = next((name for name in first.check_ids if name in _PERFORMANCE_CHECKS), first.check_ids[0] if first.check_ids else "serving")
     check_label = CHECK_NAMES.get(check, check.replace("_", " ").capitalize())
+    if check == "knee":
+        return check, check_label
     if check == "multi_user" and first.workload.get("role"):
         return check, condition_for(first.scenario, first.workload)["label"]
     if point:
@@ -591,15 +596,12 @@ def _window_summary(report, target, window, records, series, observation, *, mea
     dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − tokens in the first answer read); token counts proven by streamed logprobs and usage")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
-    timing_exclusions = Counter(reason[1] for r in good if (reason := r.token_timing_reason))
-    metrics["tpot_direct"]["exclusion_reasons"] = dict(timing_exclusions)
     dist("generation_pace", generation_rates, "Generation pace (per request)", "tok/s",
          "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (r.itl_ms or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
     dist("itl", itl, "Inter-token latency (ITL)", "ms", "Gaps between answer arrivals (network reads, including whitespace-only reads) with token counts proven by streamed logprobs and usage; tokens that arrive together form one arrival")
     metrics["itl"]["capability_evidence"] = dict(evidence_states)
-    metrics["itl"]["exclusion_reasons"] = dict(timing_exclusions)
     for key, prop in (("answer_read_gap", "read_gaps_ms"), ("reasoning_read_gap", "reasoning_read_gaps_ms"), ("itl", "itl_ms")):
         eligible_records = modern if key == "itl" else event_records
         eligible_count = len(good) if key == "itl" else n
@@ -722,8 +724,8 @@ def _window_summary(report, target, window, records, series, observation, *, mea
             if stage else "Request lifetimes clipped to window; time weighted average",
             samples=sending_occupancy["sample_count"], **occupancy_reason)
     config = report.manifest.get("config", {})
-    put("configured_ceiling", config.get("concurrency"), "Configured ceiling", "requests", "Configuration; never used as intended concurrency",
-        reason=None if config.get("concurrency") is not None else "Not set.", action=None if config.get("concurrency") is not None else "Optionally set Simultaneous limit.")
+    ceiling = by_id.get("knee", {}).get("cap") if window["cohort_id"] == "knee" else config.get("concurrency")
+    put("configured_ceiling", ceiling, "Configured ceiling", "requests", "Configuration; never used as intended concurrency")
     for prefix in ("output", "total"):
         rate = metrics[prefix+"_throughput"]["value"]
         ratio = rate/own_occupancy["average"] if rate is not None and own_occupancy["average"] else None
@@ -787,9 +789,16 @@ def _window_summary(report, target, window, records, series, observation, *, mea
     }
     if source_rows:
         sections["prompt_sources"] = source_rows
-    from .availability import WindowFacts, explain_window
-    facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
-                        cohort=records, dispatched=dispatched, measured_in=measured_in)
+    from .availability import WindowFacts, explain_window, timing_exclusion
+    # Both measures require the same proven token arrivals. A retained reply
+    # can lack the original stream, so count only exclusions recorded at receipt.
+    timing_exclusions = Counter(reason for r in good
+                                if (reason := timing_exclusion(r.missing_reasons.get("token_timing"))))
+    for key in ("itl", "tpot_direct"):
+        metrics[key]["exclusion_reasons"] = dict(timing_exclusions)
+    facts = WindowFacts(report, window, population, good, rate_good, duration,
+                        cohort=records, dispatched=dispatched, cache_den=cache_den,
+                        occupancy_average=own_occupancy["average"], measured_in=measured_in)
     availability = explain_window(metrics, distributions, facts)
     for row in (*metrics.values(), *distributions.values()):
         states.check_metric_state(row["state"], row["value"])
@@ -917,9 +926,16 @@ def _bind_existing(report, by_id, window, records, observation, points, put, *, 
         cause="data_missing" if phase_goodput_issue else None,
         action=("Set a first-answer or completion latency limit and configure answer scoring to measure correct goodput; throughput and latency remain available."
                 if not available_goodput and not phase_goodput_issue else None))
-    put("knee", None, "Knee / saturation concurrency", "requests", "No adaptive knee evidence in this revision",
-        state="insufficient_evidence", reason="Not established. Sampled concurrency and observed throughput do not establish saturation.",
-        action="Run a supported capacity-discovery workload when available.")
+    discovery = None
+    if cohort == "knee":
+        discovery = next((check for check in report.checks
+                          if check.id == "knee" and check.target == window["target"]), None)
+    measurements = [p for p in discovery.metrics.get("points", []) if not p.get("superseded")] if discovery else []
+    estimate = discovery.metrics.get("knee") if discovery and discovery.status == states.CHECK_PASS else None
+    put("knee", estimate, "Throughput knee", "requests", "Knee discovery across the tested concurrency range",
+        samples=sum(bool(row.get("complete")) for row in measurements), eligible=len(measurements),
+        sample_unit="measurements", state="estimated" if estimate is not None else "insufficient_evidence",
+        reason=discovery.metrics.get("stop_reason") if discovery and estimate is None else None)
     if point_groups:
         put("latency_attainment", [{k: g.get(k) for k in ("shape", "valid", "timing_violations", "unattributed_timing_violations", "missing_timing", "timing_quality", "status", "reason")} for g in point_groups],
             "Latency-limit attainment", "responses", "Existing scoped per-response criteria and client-timing qualification; no new acceptance decision", samples=len(point_groups))
@@ -1398,7 +1414,7 @@ def _saved_commands(row) -> tuple[str, ...]:
         return tuple(row["action_commands"] or ())
     from .models import CHECK_NAMES
     known = {*CHECK_NAMES}
-    action = row.get("action")
+    action = row.get("full_action") or row.get("action")
     issued = [found for found in _CHECKS_COMMAND.findall(action or "")
               if set(found.removeprefix("--checks ").split(",")) <= known]
     return tuple(action_commands(action, issued))
@@ -1409,7 +1425,8 @@ def same_value_as(metrics: dict, key: str) -> str | None:
 
     Client TTFT times the first token of any kind and first useful output the first answer or tool token; with no
     reasoning in the window they time the same token. Values that merely look alike never qualify."""
-    if key != "client_ttft" or (metrics.get("first_reasoning") or {}).get("state") != "not_applicable":
+    reasoning = metrics.get("first_reasoning") or {}
+    if key != "client_ttft" or reasoning.get("state") != "not_applicable" or reasoning.get("partial"):
         return None
     value, repeated = (metrics.get(key) or {}).get("value"), (metrics.get("first_useful_output") or {}).get("value")
     return "first useful output" if value is not None and value == repeated else None
@@ -1435,18 +1452,20 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                 if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
                     note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
                 rows.append((row["label"], quantity(row["value"], row["unit"]) + (f" ({'; '.join(note)})" if note else "")))
-            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
+            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "full_reason", "action", "full_action")):
                 shared.append(row)
             else:
-                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), _saved_commands(row))
+                group = (_state_text(row["state"]), row.get("full_reason") or row.get("reason"),
+                         row.get("full_action") or row.get("action"), _saved_commands(row))
                 groups.setdefault(group, []).append(row["label"])
         unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
                        for (state, reason, action, commands), labels in groups.items()]
         if shared:
             row_states = {row["state"] for row in shared}
             state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
-            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
-                                                  availability.get("action"), shared=True,
+            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared],
+                                                  availability.get("full_reason") or availability.get("reason"),
+                                                  availability.get("full_action") or availability.get("action"), shared=True,
                                                   commands=_saved_commands(availability)))
         entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
     return entries

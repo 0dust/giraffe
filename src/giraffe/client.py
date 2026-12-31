@@ -31,6 +31,7 @@ from pydantic import ValidationError
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
 from .deployment import REDACTED, SERVER_ID_HEADERS, sanitize
+from .measurement_reasons import record_client_reasons
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
@@ -1074,6 +1075,7 @@ class LLMClient:
             except ValueError:
                 record.error, record.error_code, record.exception_class, record.not_dispatched = (
                     "Test identity credentials are unavailable.", rc.IDENTITY_UNAVAILABLE, None, True)
+                record_client_reasons(record)
                 return record
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
@@ -1081,6 +1083,7 @@ class LLMClient:
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
                     record.error, record.error_code, record.exception_class, record.not_dispatched = (
                         IDENTITY_CHANGED, rc.IDENTITY_CHANGED, None, True)
+                    record_client_reasons(record)
                     return record
             if attribution:
                 from .identities import litellm_key_fingerprint
@@ -1180,11 +1183,13 @@ class LLMClient:
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
         usage_consistent = True
+        reasoning_seen = False
+        reasoning_details: list[str] = []
         fingerprint_conflict = False
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
-        reads_truncated = False
+        first_omitted_offset: int | None = None
         read_id = 0
         finish_read_id = None
         reasoning_read_ids: set[int] = set()
@@ -1349,10 +1354,10 @@ class LLMClient:
             record.response_events.append({"sequence": response_sequence, "kind": kind, **metadata})
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
-            nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
+            nonlocal last_answer, response_sequence, assistant_content_present, tool_output, first_omitted_offset
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
-            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content
-            nonlocal separate_reasoning
+            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
+            nonlocal reasoning_seen, unread_content, separate_reasoning
             if reasoning_off is not None:
                 reasoning_off.observe(data, streaming=streaming)
             separate_reasoning |= _counts_reasoning(data)
@@ -1427,6 +1432,9 @@ class LLMClient:
                     if cached_tokens is not None:
                         record.cache_source = "usage.prompt_tokens_details.cached_tokens"
                 record.reasoning_tokens = reasoning_tokens
+                # A partial count or a top-level count establishes presence, not a final breakdown.
+                if reasoning_tokens or _token_count(usage.get("reasoning_tokens")):
+                    reasoning_seen = True
                 if record.output_tokens is not None and reasoning_tokens is not None:
                     record.output_tokens = max(0, record.output_tokens - reasoning_tokens)
                 if completion_tokens is None:
@@ -1466,6 +1474,15 @@ class LLMClient:
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
                 raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
+            if reasoning_off is None:
+                if "reasoning_details" in content:
+                    reasoning_details.extend(_readable_texts(content["reasoning_details"]))
+                # A blank primary field can hide readable reasoning. In a stream
+                # the nonempty primary already records a reasoning read.
+                if not streaming and content.get("reasoning_content") and "reasoning" in content:
+                    secondary = "".join(_readable_texts(content["reasoning"]))
+                    if _mask_reasoning_tags(secondary).strip():
+                        reasoning_seen = True
             if conversation:
                 if content.get("role", "assistant") != "assistant":
                     raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")
@@ -1600,8 +1617,8 @@ class LLMClient:
                 if not content_reads or content_reads[-1][2] != read_id:
                     if len(content_reads) < _MAX_CONTENT_READS:
                         content_reads.append((len(record.output), now, read_id, completion_tokens, reasoning_tokens))
-                    else:
-                        reads_truncated = True
+                    elif first_omitted_offset is None:
+                        first_omitted_offset = len(record.output)
                 else:
                     # Missing usage on a later content event invalidates this boundary.
                     content_reads[-1] = (content_reads[-1][0], now, read_id, completion_tokens, reasoning_tokens)
@@ -2005,6 +2022,10 @@ class LLMClient:
             reasoning_output = _mask_reasoning_tags(record.output) if stripped else ""
             if reasoning_off is not None:
                 record.reasoning_off = reasoning_off.result(valid=record.valid)
+                if reasoning_off.tokens_reported or record.reasoning_off.evidence:
+                    reasoning_seen = True
+            elif reasoning_details and _mask_reasoning_tags("".join(reasoning_details)).strip():
+                reasoning_seen = True
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
             answer_events = 0
@@ -2057,6 +2078,7 @@ class LLMClient:
                 last_read = at
                 last_read_id = content_read_id
                 last_counts = (completion_count, reasoning_count)
+            reads_truncated = first_omitted_offset is not None
             if usage_consistent and not reads_truncated and not tool_parts:
                 needs_reasoning = bool(record.reasoning.strip() or stripped or previous_reasoning)
                 def answer_count(counts):
@@ -2078,6 +2100,12 @@ class LLMClient:
                     record.last_read_output_tokens = sum(event["token_count"] for event in events
                         if event["read_id"] <= last_read_id)
                     record.read_output_tokens_source = "logprobs"
+            reasoning_reads_truncated = record.read_timestamps_truncated
+            # Inline reasoning shares the content read limit. Only reasoning
+            # text beyond it loses timestamps, not a closing tag or answer.
+            if stripped and first_omitted_offset is not None:
+                reasoning_reads_truncated |= any(
+                    reasoning_output[max(a, first_omitted_offset):b].strip() for a, b in reasoning_spans)
             if reads_truncated:
                 record.read_timestamps_truncated = True
                 record.answer_reads = 0
@@ -2105,6 +2133,12 @@ class LLMClient:
                     usage_consistent=usage_consistent, separate_reasoning=separate_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
+            if record.valid and not stream and record.stream_end_ms is not None:
+                from .gateway_response import service_timing
+                record._service_timing_candidate = service_timing(response.headers, record.stream_end_ms)
+            record_client_reasons(record, reads_truncated=reads_truncated,
+                                  reasoning_seen=reasoning_seen,
+                                  reasoning_reads_truncated=reasoning_reads_truncated)
             observe("terminal")
             if spec.answer_checked:
                 record.response_constraints_sha256 = response_constraint_digest(request_options)

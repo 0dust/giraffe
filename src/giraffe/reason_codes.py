@@ -431,6 +431,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "noisy_neighbor_interference_failed": ReasonSpec(frozenset({FAIL}), required={
         "user_ids": "list[str]", "slowdown": "float", "limit": "float"},
         values={"user_ids": "multi_user.SIMULATED_USER_IDS"}),
+    "knee_not_established": ReasonSpec(frozenset({INCONCLUSIVE})),
     "multi_user_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE})),
     # Load (load_test._result_text): the causes of non-passing conditions.
     "load_not_delivered": ReasonSpec(frozenset({INCONCLUSIVE}), required={"delivery_cause": "str", "level": "int"},
@@ -618,7 +619,7 @@ VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                              "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
-                                             "sessions", "consistency", "tools", "multi_user", "load",
+                                             "sessions", "consistency", "tools", "multi_user", "load", "knee",
                                              "gateway_access", "gateway_policy",
                                              "gateway_attribution", "placement"})
 

@@ -10,6 +10,7 @@ import re
 from .storage import NotRegularFileError, open_run_file
 
 MAX_LINE = 16 * 1024
+GEOMETRY = "mp.lookup"
 LOOKUP = "mp.lookup_prefetch.end"
 RETRIEVE = "mp.retrieve.end"
 SUBMITTED = "mp.retrieve.submitted"
@@ -87,6 +88,12 @@ def _events(path):
                 unreadable = True
                 if finished:  # otherwise the server is still writing it
                     yield None
+            elif event.get("type") == GEOMETRY:
+                # Legacy logs can contain mp.lookup without any chunk metadata.
+                meta = event.get("meta")
+                if isinstance(meta, dict) and meta.get("chunk_size") is not None:
+                    recognised = True
+                    yield event
             elif event.get("type") in (LOOKUP, SUBMITTED, RETRIEVE):
                 recognised = True
                 yield event
@@ -94,7 +101,7 @@ def _events(path):
         raise ValueError("Not an LMCache capture")
 
 
-def _counts(record, lookup, retrieve):
+def _counts(record, lookup, retrieve, chunk_size=None):
     """Split the cached tokens between the engine and LMCache, if every count agrees."""
     engine = lookup.get("engine_hit_tokens")
     l1, l2 = lookup.get("l1_hit_tokens"), lookup.get("l2_hit_tokens")
@@ -131,6 +138,24 @@ def _counts(record, lookup, retrieve):
     # last chunk out of the hit counts, so there it can end at the boundary instead.
     hit_end = covered + hit
     boundary = lookup.get("unfull_chunk_boundary")
+    if chunk_size is not None and (type(chunk_size) is not int or chunk_size <= 0 or chunk_size % 2):
+        return None
+    if chunk_size is not None and boundary == hit_end and boundary:
+        # found_count includes the APC-covered prefix, but excludes the partial
+        # final chunk. New LMCache versions add that tail to L1 after the L2 run.
+        count = lookup.get("found_count")
+        if (type(count) is not int or type(boundary) is not int or boundary > prompt
+                or count != boundary // chunk_size or covered % chunk_size or l2 % chunk_size):
+            return None
+        tail = boundary % chunk_size
+        if not 0 < tail <= l1:
+            return None
+        # Use the same full-chunk ranges as older captures. A windowed model
+        # can leave the entire tail behind when it needs to recompute the end.
+        if cached == boundary - tail and boundary != prompt:
+            return None
+        l1 -= tail
+        hit_end -= tail
     ends = [hit_end]
     if type(boundary) is int and boundary > hit_end:
         ends.append(boundary)
@@ -141,7 +166,7 @@ def _counts(record, lookup, retrieve):
         reached = cached == end or end == prompt == cached + 1
         # A later start is a whole number of chunks away, and chunk sizes are even. An odd
         # distance means LMCache held back the last prompt token.
-        if reached and start >= covered and (start - covered) % 2 == 0:
+        if reached and start >= covered and (start - covered) % (chunk_size or 2) == 0:
             break
     else:
         return None
@@ -203,7 +228,7 @@ def attach_lmcache_events(report, path):
             if kind in group or group.setdefault("session", session) != session:
                 ambiguous.add(key)
                 continue
-            group[kind] = meta
+            group[kind] = meta.get("chunk_size") if kind == GEOMETRY else meta
             group[kind + "_ts"] = ts
     except (OSError, NotRegularFileError) as error:
         reason = _read_error(error)
@@ -246,10 +271,12 @@ def attach_lmcache_events(report, path):
             continue
         lookup_ts = group[LOOKUP + "_ts"]
         submitted = group.get(SUBMITTED + "_ts", lookup_ts)
-        if not sent <= lookup_ts <= submitted <= group.get(RETRIEVE + "_ts", submitted) <= done:
+        shape_ts = group.get(GEOMETRY + "_ts", lookup_ts)
+        finished = group.get(RETRIEVE + "_ts", submitted)
+        if not sent <= shape_ts <= lookup_ts <= submitted <= finished <= done:
             unavailable[record.id] = "invalid_window"
             continue
-        row = _counts(record, group[LOOKUP], group.get(RETRIEVE))
+        row = _counts(record, group[LOOKUP], group.get(RETRIEVE), group.get(GEOMETRY))
         if row is None:
             unavailable[record.id] = "inconsistent_counts"
         elif "unattributed_tokens" in row:
