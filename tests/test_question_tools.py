@@ -699,7 +699,7 @@ async def test_live_performance_gives_the_tool_call_reason(tmp_path, monkeypatch
         performance = (await client.get(f"/api/runs/{identifier}/performance")).text
         await client.post(f"/api/runs/{identifier}/cancel", json={})
         await finished(client, identifier)
-    assert "Tool-call replies (1/1) have no answer-token stream to time." in performance
+    assert "Tool-call replies (1/1) do not establish answer-token pace." in performance
 
 
 @pytest.mark.parametrize("retention", ["none", "all"])

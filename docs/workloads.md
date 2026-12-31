@@ -860,10 +860,11 @@ usage. Tokens received in one client network read form one arrival.
   tokens - tokens in the first arrival)`. With logprob counts it equals the
   TPOT estimate, except when the leading or trailing answer read is
   whitespace-only.
-- **ITL** is the gap in milliseconds between consecutive arrivals, one sample
-  per arrival. Tokens that arrive together are one arrival, never a 0 ms gap;
-  when arrivals hold several tokens, the ITL details give the average tokens
-  per arrival.
+- **ITL** is the gap in milliseconds between consecutive arrivals. Three
+  arrivals give two gaps. Tokens received together form one arrival and add
+  no extra gaps. When tokens arrive together, the details show how many
+  arrivals held multiple tokens and the mean tokens per arrival. Both figures
+  cover only replies that qualify for ITL, excluding single-arrival replies.
 - **Answer read gaps** skip whitespace-only reads, while ITL counts a
   whitespace-only read that carries proven tokens as an arrival: reads `A`, a
   space and `B` at 100, 200 and 400 ms give one 300 ms read gap and ITL gaps of
@@ -871,8 +872,19 @@ usage. Tokens received in one client network read form one arrival.
 
 `vllm bench serve` records one gap per streamed chunk, and SGLang
 `bench_serving` divides a chunk's gap by its new tokens when speculative
-decoding is on. Giraffe records one gap per network read, so its ITL can differ
-from both. With speculative decoding, vLLM can accept the stop token in the
+decoding is on. Giraffe times the gap between answer reads, so its ITL can
+differ from both.
+
+When comparing ITL with server histograms, match the requests and time
+window and check what each sample represents. [vLLM](https://docs.vllm.ai/en/latest/design/metrics/)
+measures gaps between engine outputs separately from per-request TPOT.
+[SGLang](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/observability/metrics_collector.py)
+divides an interval by the number of new tokens and counts that value once
+per token. Several outputs can share a client read, even on a direct
+connection. A difference in p95 alone cannot tell you how much delay the
+network added or where tokens were grouped.
+
+With speculative decoding, vLLM can accept the stop token in the
 answer's last step: its logprob is listed but its text is not streamed. When
 that event finishes with `stop`, Giraffe leaves out that last entry and handles
 usage as for an unstreamed stop token (below).
@@ -934,6 +946,38 @@ stream-pause measurements remain independent of token counts. End-to-end output
 rate uses total output usage divided by total request time and remains separate.
 Older request records without boundary counts cannot establish the corrected
 generation pace, while their saved timing and total usage remain readable.
+
+## Gateway and model server time
+
+Giraffe streams replies by default. A stream's headers arrive before the
+answer finishes, so they cannot establish how much time each service spent
+on the full reply. For a separate diagnostic, run with
+`--checks serving --no-stream` (or `checks: [serving]` and `stream: false` in YAML). This
+measures new requests and cannot explain the wait on an earlier stream.
+
+Open **Timing & transport details** in the run or standalone HTML report.
+Giraffe shows two measurements when the same non-streaming response supplies
+both [LiteLLM headers](https://github.com/BerriAI/litellm-docs/blob/main/docs/proxy/response_headers.md).
+
+- **Gateway overhead** comes from `x-litellm-overhead-duration-ms`.
+- **Model server processing** comes from `llm_provider-openai-processing-ms`,
+  the forwarded [provider API processing time](https://developers.openai.com/api/reference/overview#debugging-requests).
+  It can include work beyond inference.
+
+OpenAI-compatible endpoints such as vLLM, SGLang, Ollama and llama.cpp may
+omit `openai-processing-ms`. If the provider omits it or the gateway does
+not forward it, the pair is unavailable. Subtracting overhead from
+`x-litellm-response-duration-ms` still includes
+[network time](https://docs.litellm.ai/docs/proxy/lens/traces).
+For example, a 120 ms client wait with 5 ms of overhead and 90 ms of
+reported provider processing leaves 25 ms unattributed.
+
+The optional `requests[].service_timing` object records `gateway_overhead_ms`
+and `provider_processing_ms` with their source and scope. The pair is omitted
+for streams, setup probes, unsuccessful responses,
+missing or inconsistent measurements, and reported cache hits, retries or
+fallbacks. Giraffe relies on the gateway to report these events. These
+measurements leave the client timings and verdicts unchanged.
 
 ## Server prefill time on ordinary requests
 

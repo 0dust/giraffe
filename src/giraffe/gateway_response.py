@@ -4,7 +4,7 @@ from decimal import Decimal
 import re
 
 from .gateway_json import parse_gateway_json
-from .models import GatewayResponseEvidence
+from .models import GatewayResponseEvidence, ServiceTiming
 
 
 _LIMITER_VERSION_HEADER = "x-litellm-rate-limiter-version"
@@ -28,6 +28,31 @@ _CAPACITY_REJECTION = re.compile(
     r"Model capacity reached for (?P<model>[^,\r\n]{1,256})\. "
     r"Priority: (?P<tier>[^,\r\n]{1,64})" + _DYNAMIC_FIELDS
 )
+
+
+def service_timing(headers, receipt_ms: float) -> ServiceTiming | None:
+    """LiteLLM forwards the provider's own processing measurement on this response."""
+    overhead = headers.get("x-litellm-overhead-duration-ms")
+    processing = headers.get("llm_provider-openai-processing-ms")
+    if overhead is None or processing is None:
+        return None
+    if (any(name in headers for name in ("x-litellm-cache-key", "x-litellm-max-retries",
+                                         "x-litellm-fallback-reason"))
+            or headers.get("x-litellm-attempted-retries", "0") != "0"
+            or headers.get("x-litellm-recovered-provider-errors", "0") != "0"
+            or headers.get("x-litellm-attempted-fallbacks", "0") != "0"):
+        return None
+    # HTTPX combines repeated fields with commas. Reject those along with
+    # signs, units, non-finite values and unbounded numbers.
+    total = headers.get("x-litellm-response-duration-ms")
+    if any(not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,24})?", value)
+           for value in (overhead, processing, total) if value is not None):
+        return None
+    # Gateway total includes the upstream round trip. It only bounds the pair.
+    if total is not None and not Decimal(overhead) + Decimal(processing) <= Decimal(total) <= Decimal(str(receipt_ms)):
+        return None
+    return ServiceTiming(source="litellm.openai_headers", scope="non_streaming_response",
+                         gateway_overhead_ms=float(overhead), provider_processing_ms=float(processing))
 
 
 def _bounded_limit(value):

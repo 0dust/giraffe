@@ -416,7 +416,7 @@ def test_export_reads_each_window_once_for_advice(monkeypatch):
         assert exported["values"][exported["keys"][f"{target}|{window}"]]["targets"][0]["summaries"] == summaries
 
 
-@pytest.mark.parametrize("schema", [8, 9])  # Main saved this advice under both.
+@pytest.mark.parametrize("schema", [8, 9, 10, 11, 12, 13])
 def test_saved_report_with_earlier_advice_is_explained_again(schema):
     value = run(gateway())
     raw = value.model_dump(mode="json")

@@ -782,6 +782,40 @@ class LogprobEvidence(PersistedModel):
     tokens: list[LogprobToken] = Field(default_factory=list)
 
 
+def tokens_sha256(sequence: list[str]) -> str:
+    return hashlib.sha256("\n".join(sequence).encode()).hexdigest()
+
+
+class AnswerTokens(PersistedModel):
+    """Which tokens the server reported for one reply; token_comparison.py defines the values."""
+    request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
+    reason: Literal["temperature_not_zero", "request_failed", "reasoning_or_tool_call", "logprobs_not_requested",
+                    "logprobs_not_returned", "token_identity_missing", "token_count_missing", "token_data_incomplete"] | None = Field(
+        default=None, description="Why the tokens cannot be compared.")
+    identity: Literal["id", "bytes"] | None = None
+    count: int | None = Field(default=None, ge=0)
+    sha256: str | None = None
+    sha256_without_stop: str | None = Field(
+        default=None, description="Digest without the last token when that may be the stop token, else the same digest.")
+    text_sha256: str | None = Field(default=None, description="Digest of the answer text.")
+    sequence: list[str] | None = Field(default=None, repr=False,
+                                       description="Token identities in order. Kept only with the response text.")
+    quotes_image: bool = Field(
+        default=False, description="Whether the sequence was removed because the reply repeated image data.")
+
+    @model_validator(mode="after")
+    def evidence_or_reason(self):
+        evidence = (self.identity, self.count, self.sha256, self.sha256_without_stop, self.text_sha256)
+        if (None in evidence) if self.reason is None else (evidence != (None,) * 5 or self.sequence is not None):
+            raise ValueError("answer_tokens needs either the complete token evidence or the reason it is missing")
+        if self.sequence is not None and len(self.sequence) != self.count:
+            raise ValueError("answer_tokens count does not match its token sequence")
+        if self.sequence is not None and (self.sha256 != tokens_sha256(self.sequence) or self.sha256_without_stop not in {
+                self.sha256, tokens_sha256(self.sequence[:-1])}):
+            raise ValueError("answer_tokens digests do not match its token sequence")
+        return self
+
+
 DEFAULT_CONSISTENCY_OUTPUT_TOKENS = 192
 
 
@@ -2757,6 +2791,34 @@ class PrefillPromptCounts(PersistedModel):
         return any(value is not None for value in (self.source, self.processed_tokens, self.cached_tokens))
 
 
+class ServiceTiming(PersistedModel):
+    """Two durations reported on a single non-streaming response."""
+
+    source: Literal["litellm.openai_headers"]
+    scope: Literal["non_streaming_response"]
+    gateway_overhead_ms: float = Field(strict=True, ge=0)
+    provider_processing_ms: float = Field(strict=True, ge=0)
+
+    @classmethod
+    def qualified(cls, value, request: dict) -> ServiceTiming | None:
+        """Use the terminal outcome and body receipt, including on saved and journal reads."""
+        if (value is None or request.get("stream") is not False or request.get("sent") is not True
+                or request.get("not_dispatched") or request.get("status") != states.REQUEST_COMPLETED
+                or request.get("valid") is not True or request.get("http_status") != 200
+                or not isinstance(request.get("scenario"), str) or request["scenario"] in states.SETUP_PROBE_SCENARIOS):
+            return None
+        try:
+            pair = cls.model_validate(value)
+        except ValidationError:
+            return None
+        receipt, elapsed = request.get("stream_end_ms"), request.get("elapsed_ms")
+        if (type(receipt) not in (int, float) or type(elapsed) not in (int, float)
+                or not 0 < receipt <= elapsed <= sys.float_info.max
+                or pair.gateway_overhead_ms + pair.provider_processing_ms > math.nextafter(receipt, math.inf)):
+            return None
+        return pair
+
+
 PREFILL_SOURCES = {"llamacpp.timings": "llama.cpp", "ollama.timings": "Ollama"}
 
 
@@ -2826,6 +2888,11 @@ class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
 
+    @field_validator("service_timing", mode="before")
+    @classmethod
+    def optional_service_timing(cls, value, info: ValidationInfo):
+        return ServiceTiming.qualified(value, info.data)
+
     @field_validator("prefill", "prefill_prompt_counts", mode="wrap")
     @classmethod
     def optional_prefill(cls, value, handler, info: ValidationInfo):
@@ -2883,11 +2950,12 @@ class RequestRecord(PersistedModel):
         if not self.tool_calls_stripped:
             result.pop("tool_calls_stripped", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
-                     "identity", "gateway_evidence",
+                     "identity", "gateway_evidence", "service_timing",
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message", "reasoning_off"):
+                     "error_code", "exception_class", "server_message", "answer_tokens",
+                     "reasoning_off"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2908,6 +2976,7 @@ class RequestRecord(PersistedModel):
     _named: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
+    _service_timing_candidate: ServiceTiming | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -3021,6 +3090,7 @@ class RequestRecord(PersistedModel):
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
     logprob_evidence: LogprobEvidence | None = None
+    answer_tokens: AnswerTokens | None = None
     tool_evaluation: ToolEvaluation | None = None
     tool_request_options: dict[str, Any] | None = None
     assistant_message: dict[str, Any] | None = None
@@ -3033,6 +3103,7 @@ class RequestRecord(PersistedModel):
     input_chars: int = 0
     requested_max_tokens: int = 0
     stream: bool = True
+    service_timing: ServiceTiming | None = None
     traffic_rate_rps: float | None = None
     traffic_class: str | None = None
     scheduled_offset_ms: float | None = None
@@ -3168,7 +3239,10 @@ class RequestRecord(PersistedModel):
 
     @property
     def returned_tool_calls(self) -> bool:
-        return self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
+        """Structural events survive removal of tool names and arguments."""
+        return (self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
+                or any(event.get("kind") == "tool_call" for event in self.response_events)
+                or any(event.get("kind") == "tool_arguments" for event in self.output_events))
 
     @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
@@ -3178,18 +3252,20 @@ class RequestRecord(PersistedModel):
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
         if self.returned_tool_calls:
-            return "tool_call", "Tool-call replies have no answer-token stream to time."
+            return "tool_call", "Tool-call replies do not establish answer-token pace."
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."
             return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1:
             return "short_answer", "Reply had one answer token or fewer."
-        if self.answer_reads < 2:
-            return "single_read", "Answer arrived in fewer than two network reads."
-        if (self.first_output_ms is None or self.last_output_ms is None
+        if self.answer_reads == 1:
+            return "single_read", "Only one network read contained visible answer text."
+        if self.answer_reads < 1 and self.read_timestamps_truncated:
+            return "truncated", "Answer-read timing evidence was truncated."
+        if (self.answer_reads < 1 or self.first_output_ms is None or self.last_output_ms is None
                 or self.last_output_ms <= self.first_output_ms):
-            return "no_timing", "First/last answer times were not recorded."
+            return "no_timing", "First/last answer times do not establish an interval."
         first, last = self.first_read_output_tokens, self.last_read_output_tokens
         if first is None or last is None or not 0 < first < last <= self.output_tokens:
             return "final_only_usage", "Token counts at the first and last answer reads were not recorded."

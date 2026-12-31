@@ -374,6 +374,9 @@ def usage(key, row, f):
     return result
 
 
+SINGLE_READ_ACTION = "Raise the output length. Check for buffering only if long answers still arrive all at once."
+
+
 def pace(key, row, f):
     return pace_reason(key, f, *f.dominant(f.pace_reasons))
 
@@ -397,12 +400,15 @@ def pace_reason(key, f, code, count):
                   "Raise Output cap (--max-output-tokens) or use prompts that produce longer answers.")
         return Explanation("too_few_samples", f"Answers were too short: {count}/{m} replies had 1 token or fewer, so there is no token interval to time.", action)
     if code == "single_read":
-        return Explanation("endpoint_unsupported", f"{count}/{m} answers arrived in a single network read (streaming is buffered by the server or a proxy), leaving no first-to-last interval.",
-                           "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
+        return Explanation("data_missing", f"On {count}/{m} replies, only a single network read contained visible answer text, leaving no first-to-last interval.",
+                           SINGLE_READ_ACTION)
+    if code == "truncated":
+        return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
     if code == "no_timing":
-        return Explanation("data_missing", f"First/last answer times were not recorded on {count}/{m} replies.", "Rerun with a current Giraffe version.")
+        return Explanation("data_missing", f"First/last answer times do not establish an interval on {count}/{m} replies.",
+                           "Check the recorded answer-read counts and timestamps.")
     if code == "tool_call":
-        return Explanation("not_applicable", f"Tool-call replies ({count}/{m}) have no answer-token stream to time.")
+        return Explanation("not_applicable", f"Tool-call replies ({count}/{m}) do not establish answer-token pace.")
     if code == "final_only_usage":
         return Explanation("endpoint_unsupported", f"The endpoint reported only a final token total on {count}/{m} replies; {name} needs token counts at the first and last streamed read.",
             "Use streamed logprobs or set request_options.stream_options.continuous_usage_stats: true on a compatible server.",
@@ -454,16 +460,14 @@ def token_timing(key, row, f):
         return nonstreamed(f)
     if code == "no_usage":
         return usage(key, row, f)
-    if code in {"reasoning_unseparated", "short_answer"}:
+    if code in {"reasoning_unseparated", "short_answer", "truncated"}:
         return pace_reason(key, f, code, count)
-    if code == "truncated":
-        return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
     if code == "reasoning_inline":
         return Explanation("data_missing", f"Reasoning appeared inline in the answer on {count}/{m} replies, so answer tokens have no separate arrival times.",
                            "Use a server reasoning parser that returns reasoning as a separate field.")
     if code == "single_arrival":
         return Explanation("data_missing", f"Every answer token arrived in one network read on {count}/{m} replies, so there is no interval to time.",
-                           "Raise the output length; if answers are long and still arrive at once, something is buffering the stream before Giraffe reads it.")
+                           SINGLE_READ_ACTION)
     if code not in (None, "unproven_tokens"):
         return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
                            "Open the streamed content-event evidence for these requests.")
@@ -625,14 +629,18 @@ def read_gap(key, row, f):
         return nonstreamed(f)
     code, count = f.dominant(f.pace_reasons)
     if code == "tool_call":
-        return pace_reason(key, f, code, count)
-    return Explanation("too_few_samples", "Answers did not arrive in at least two separate network reads, so there is no first-to-last interval.",
-                       "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
+        return Explanation("not_applicable", f"Tool-call replies ({count}/{f.n_good}) lack a measured interval between answer reads.")
+    replies = f.good if key == "answer_streaming" else f.population
+    if all(r.stream and not r.read_timestamps_truncated and r.answer_reads == 1 and not r.returned_tool_calls for r in replies):
+        return Explanation("too_few_samples", "Each reply had just one network read with visible answer text, leaving no first-to-last interval.",
+                           SINGLE_READ_ACTION)
+    return Explanation("too_few_samples", "The recorded answer reads do not establish an interval.",
+                       "Check the recorded answer-read counts and timestamps.")
 
 
 def completion_tail(key, row, f):
     if all(r.returned_tool_calls for r in f.good):
-        return pace_reason(key, f, "tool_call", f.n_good)
+        return Explanation("not_applicable", "Tool-call replies lack a measured interval from the last answer read to completion.")
     return Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.",
                        "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text.")
 

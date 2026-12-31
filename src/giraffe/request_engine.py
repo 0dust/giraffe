@@ -24,7 +24,8 @@ from .conditions import request_status
 from .display_format import plain_number
 from .fixtures import remove_quoted_images
 from .message_content import text_chars
-from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
+from .models import (PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord,
+                     ServiceTiming, SHARED_BASELINE_EXCLUDED_WORKLOADS)
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
 from .stop_cause import stopping_fields
@@ -870,6 +871,9 @@ async def request(
                 run.records.append(record)
                 run._observe_placement(target, record)
                 _qualify_prefill(run, target, record)
+                if record._service_timing_candidate is not None:
+                    record.service_timing = ServiceTiming.qualified(record._service_timing_candidate, vars(record))
+                    record._service_timing_candidate = None
                 if record.scenario not in states.SETUP_PROBE_SCENARIOS:
                     run.saved_counts[record.target] += 1
                     run._publish_request_counts()
@@ -924,7 +928,7 @@ async def request(
                     "elapsed_ms", "first_output_ms", "check_ids", "http_status", "retry_after_seconds", "sent",
                     "request_timeout_seconds", "termination_reason", "termination_limit_seconds",
                     "started_at", "dispatch_ms", "completed_ms", "timing_start_ms",
-                    "tool_call_reply",
+                    "tool_call_reply", "service_timing",
                     *({"request_body_sent_ms"} if record.request_body_sent_ms is not None else ()),
                     "timing_schema", "first_token_ms", "first_reasoning_ms", "last_output_ms",
                     "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",

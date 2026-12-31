@@ -67,7 +67,7 @@ from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, cond
 from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence,
+from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence, ServiceTiming,
                             RequestRecord, RunConfig, RunReport, ScaleDownMarker)
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
@@ -1291,6 +1291,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     request["sent"] = value["sent"]
                                 elif type(record.get("sent")) is bool:
                                     request["sent"] = record["sent"]
+                                if "service_timing" in record:
+                                    timing = ServiceTiming.qualified(record["service_timing"], record | request)
+                                    if timing is not None:
+                                        request["service_timing"] = timing.model_dump()
                                 budget_slot = value.get("budget_request_slot")
                                 if (value.get("budget_exempt") or not isinstance(budget_slot, int)
                                         or isinstance(budget_slot, bool) or budget_slot < 0):
