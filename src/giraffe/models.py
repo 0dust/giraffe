@@ -21,6 +21,8 @@ from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationErr
 
 
 from . import __version__, states
+from .measurement_reasons import MeasurementField, MeasurementReason
+from .message_content import accepted_content, image_count, images_omitted, without_images
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -40,6 +42,7 @@ CHECK_NAMES = {
     "first_output": "First answer",
     "generation": "Generation",
     "load": "Load test",
+    "knee": "Knee discovery",
     "scale_down": "Scale-down continuity",
     "context": "Context recall",
     "correctness": "Answer correctness",
@@ -72,6 +75,7 @@ SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attri
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
                "correctness", "json", "cancellation", "recovery", "gpu", "scale_down")
 DEFAULT_CHECKS = ("access", "serving", "correctness", "first_output")
+DEFAULT_KNEE_CAP = 64
 
 
 class Model(BaseModel):
@@ -83,10 +87,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "8"
+CURRENT_SCHEMA = "9"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7", "8"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -444,6 +448,8 @@ def required_concurrency(config) -> dict[str, Any]:
         elif check == "load":
             from giraffe.load_test import required_slots
             peak = required_slots(config)
+        elif check == "knee":
+            peak = config.knee_cap
         by_check[check] = peak
     per_target = max(by_check.values(), default=1)
     return {"per_target_peak": per_target,
@@ -776,6 +782,40 @@ class LogprobEvidence(PersistedModel):
     reason: str
     requested_top_logprobs: int
     tokens: list[LogprobToken] = Field(default_factory=list)
+
+
+def tokens_sha256(sequence: list[str]) -> str:
+    return hashlib.sha256("\n".join(sequence).encode()).hexdigest()
+
+
+class AnswerTokens(PersistedModel):
+    """Which tokens the server reported for one reply; token_comparison.py defines the values."""
+    request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
+    reason: Literal["temperature_not_zero", "request_failed", "reasoning_or_tool_call", "logprobs_not_requested",
+                    "logprobs_not_returned", "token_identity_missing", "token_count_missing", "token_data_incomplete"] | None = Field(
+        default=None, description="Why the tokens cannot be compared.")
+    identity: Literal["id", "bytes"] | None = None
+    count: int | None = Field(default=None, ge=0)
+    sha256: str | None = None
+    sha256_without_stop: str | None = Field(
+        default=None, description="Digest without the last token when that may be the stop token, else the same digest.")
+    text_sha256: str | None = Field(default=None, description="Digest of the answer text.")
+    sequence: list[str] | None = Field(default=None, repr=False,
+                                       description="Token identities in order. Kept only with the response text.")
+    quotes_image: bool = Field(
+        default=False, description="Whether the sequence was removed because the reply repeated image data.")
+
+    @model_validator(mode="after")
+    def evidence_or_reason(self):
+        evidence = (self.identity, self.count, self.sha256, self.sha256_without_stop, self.text_sha256)
+        if (None in evidence) if self.reason is None else (evidence != (None,) * 5 or self.sequence is not None):
+            raise ValueError("answer_tokens needs either the complete token evidence or the reason it is missing")
+        if self.sequence is not None and len(self.sequence) != self.count:
+            raise ValueError("answer_tokens count does not match its token sequence")
+        if self.sequence is not None and (self.sha256 != tokens_sha256(self.sequence) or self.sha256_without_stop not in {
+                self.sha256, tokens_sha256(self.sequence[:-1])}):
+            raise ValueError("answer_tokens digests do not match its token sequence")
+        return self
 
 
 DEFAULT_CONSISTENCY_OUTPUT_TOKENS = 192
@@ -1253,17 +1293,6 @@ def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
 _RESPONSE_ONLY_FIELDS = ("refusal", "audio", "function_call", "annotations", "reasoning", "reasoning_content")
 
 
-def _single_text_part(parts: list[Any]) -> str:
-    """The text of a one-part message. Anything else could change the prompt, so it is refused."""
-    if any(not isinstance(part, dict) or part.get("type") != "text" for part in parts) or not parts:
-        raise ValueError("message content parts must be text")
-    if len(parts) > 1:
-        raise ValueError("servers join content parts differently; combine them into one text")
-    if set(parts[0]) != {"type", "text"} or not isinstance(parts[0]["text"], str):
-        raise ValueError('a text content part must be exactly {"type": "text", "text": "..."}')
-    return parts[0]["text"]
-
-
 def _without_call_index(call: Any) -> Any:
     # Streamed calls carry their position. Requests do not send it.
     if isinstance(call, dict) and type(call.get("index")) is int:
@@ -1283,7 +1312,7 @@ class RequestPackMessage(Model):
     # Captured messages load as they are. Fields that carry no meaning are dropped. Anything
     # that can change the prompt is kept and sent.
     role: Literal["system", "developer", "user", "assistant", "tool"]
-    content: str | None = None
+    content: str | list[dict[str, Any]] | None = None
     name: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
@@ -1305,7 +1334,7 @@ class RequestPackMessage(Model):
         if isinstance(data.get("tool_calls"), list):
             data["tool_calls"] = [_without_call_index(call) for call in data["tool_calls"]]
         if isinstance(data.get("content"), list):
-            data["content"] = _single_text_part(data["content"])
+            data["content"] = accepted_content(data["content"])
         return data
 
     @model_serializer(mode="wrap")
@@ -1319,6 +1348,10 @@ class RequestPackMessage(Model):
     def nonempty_text(self):
         if self.name is not None and (not self.name.strip() or not self.name.isprintable()):
             raise ValueError("message name must be printable text")
+        if image_count(self.content):
+            if self.role != "user":
+                raise ValueError("only user messages can include images")
+            return self
         # Tool calls and tool results are checked per stack, where the index is known.
         if self.role != "tool" and self.tool_calls is None and self.tool_call_id is None and (
                 not isinstance(self.content, str) or not self.content.strip()):
@@ -1789,6 +1822,14 @@ class RequestPack(Model):
     version: Literal[1]
     cases: list[RequestPackCase] = Field(min_length=1, max_length=MAX_REQUEST_PACK_CASES)
 
+    @property
+    def has_images(self) -> bool:
+        return any(image_count(message.content) for case in self.cases for message in case.messages)
+
+    @property
+    def images_omitted(self) -> bool:
+        return any(images_omitted(message.content) for case in self.cases for message in case.messages)
+
     @model_validator(mode="after")
     def validate_pack(self):
         ids = [case.fixture_id for case in self.cases]
@@ -1799,7 +1840,8 @@ class RequestPack(Model):
                                  ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError, UnicodeError) as error:
             raise ValueError("request pack must contain finite JSON values") from error
-        if len(encoded) > MAX_REQUEST_PACK_BYTES:
+        # The omitted form of a small image is longer than its data, and a pack that holds it is never sent.
+        if len(encoded) > MAX_REQUEST_PACK_BYTES and not self.images_omitted:
             raise ValueError("request pack exceeds 1 MiB")
         return self
 
@@ -2298,11 +2340,20 @@ class RunConfig(Model):
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
+        self.validate_pack_images()
         return self
 
     def validate_request_pack_presence(self) -> None:
         if self.request_pack is None:
             raise ValueError("request_pack is required for the selected request source")
+
+    def validate_pack_images(self) -> None:
+        if (self.request_source == "request_pack" and self.request_pack
+                and {"load", "correctness", "knee"}.intersection(self.checks) and self.request_pack.images_omitted):
+            raise PydanticCustomError("request_pack_images_omitted",
+                "These questions come from a saved run, which does not keep image data. "
+                "Load the original request pack (--request-pack FILE) before running them.",
+                {"fields": ["request_pack"]})
 
     def validate_active_judges(self) -> None:
         if (self.request_source == "request_pack" and self.request_pack
@@ -2325,6 +2376,10 @@ class RunConfig(Model):
             raise ValueError(f"unsupported check: {check_id}")
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
+        if check_id == "knee":
+            return {"concurrency": self.concurrency or DEFAULT_KNEE_CAP,
+                    "max_requests": self.max_requests, "max_duration_seconds": self.max_duration_seconds,
+                    "max_output_tokens": self.max_output_tokens, "request_timeout_seconds": self.request_timeout_seconds}
         options = self.test_options.get(check_id, CheckOptions())
         special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
@@ -2387,6 +2442,12 @@ class RunConfig(Model):
         if "access" in self.checks:
             resolved["request_timeout_seconds"] = self.effective_check("access")["request_timeout_seconds"]
         return resolved
+
+    @property
+    def knee_cap(self) -> int:
+        """Share the discovery ceiling between endpoints running at the same time."""
+        targets = len(self.targets) if self.overlap_models else 1
+        return max(1, (self.concurrency or DEFAULT_KNEE_CAP) // targets)
 
     def inherited_concurrency(self, value: int) -> int:
         if self.concurrency is None:
@@ -2518,7 +2579,14 @@ class DraftTarget(Target):
     model: str
 
 
-class ConfigDraft(RunConfig):
+class SavedConfig(RunConfig):
+    """A configuration read back from a saved run, which does not keep image data. Never executed."""
+
+    def validate_pack_images(self) -> None:
+        pass
+
+
+class ConfigDraft(SavedConfig):
     """Editable configuration; validate as RunConfig before any execution."""
 
     targets: list[DraftTarget] = Field(min_length=1)
@@ -2535,6 +2603,7 @@ class ConfigDraft(RunConfig):
 
 
 class RequestSpec(Model):
+    model_config = ConfigDict(hide_input_in_errors=True)
     _gateway_access_credential_digest: bytes | None = PrivateAttr(default=None)
     identity: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
         description="Explicit gateway probe identity. Probes retain numeric response evidence, not response text.")
@@ -2562,6 +2631,7 @@ class RequestSpec(Model):
     timeout_check: str | None = Field(default=None, exclude=True)
     timeout_setting: str | None = Field(default=None, exclude=True)
     _fixture_request_timeout_seconds: float | None = PrivateAttr(default=None)
+    _messages_without_images: list[dict[str, Any]] | None = PrivateAttr(default=None)
     load_point: dict[str, Any] | None = None
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
@@ -2571,6 +2641,14 @@ class RequestSpec(Model):
     @property
     def answer_checked(self) -> bool:
         return self.scorer != "none" or self.must_not_contain is not None
+
+    def prepare_images(self) -> None:
+        """Read and hash the images once. Copies of this request, one for each time it is sent, share the result."""
+        self._messages_without_images = without_images(self.messages)
+
+    @property
+    def messages_without_images(self) -> list[dict[str, Any]]:
+        return self._messages_without_images or without_images(self.messages)
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity(self, handler):
@@ -2715,6 +2793,34 @@ class PrefillPromptCounts(PersistedModel):
         return any(value is not None for value in (self.source, self.processed_tokens, self.cached_tokens))
 
 
+class ServiceTiming(PersistedModel):
+    """Two durations reported on a single non-streaming response."""
+
+    source: Literal["litellm.openai_headers"]
+    scope: Literal["non_streaming_response"]
+    gateway_overhead_ms: float = Field(strict=True, ge=0)
+    provider_processing_ms: float = Field(strict=True, ge=0)
+
+    @classmethod
+    def qualified(cls, value, request: dict) -> ServiceTiming | None:
+        """Use the terminal outcome and body receipt, including on saved and journal reads."""
+        if (value is None or request.get("stream") is not False or request.get("sent") is not True
+                or request.get("not_dispatched") or request.get("status") != states.REQUEST_COMPLETED
+                or request.get("valid") is not True or request.get("http_status") != 200
+                or not isinstance(request.get("scenario"), str) or request["scenario"] in states.SETUP_PROBE_SCENARIOS):
+            return None
+        try:
+            pair = cls.model_validate(value)
+        except ValidationError:
+            return None
+        receipt, elapsed = request.get("stream_end_ms"), request.get("elapsed_ms")
+        if (type(receipt) not in (int, float) or type(elapsed) not in (int, float)
+                or not 0 < receipt <= elapsed <= sys.float_info.max
+                or pair.gateway_overhead_ms + pair.provider_processing_ms > math.nextafter(receipt, math.inf)):
+            return None
+        return pair
+
+
 PREFILL_SOURCES = {"llamacpp.timings": "llama.cpp", "ollama.timings": "Ollama"}
 
 
@@ -2784,6 +2890,11 @@ class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
 
+    @field_validator("service_timing", mode="before")
+    @classmethod
+    def optional_service_timing(cls, value, info: ValidationInfo):
+        return ServiceTiming.qualified(value, info.data)
+
     @field_validator("prefill", "prefill_prompt_counts", mode="wrap")
     @classmethod
     def optional_prefill(cls, value, handler, info: ValidationInfo):
@@ -2838,12 +2949,15 @@ class RequestRecord(PersistedModel):
             result.pop("response_warnings", None)
         if not self.tool_call_reply:
             result.pop("tool_call_reply", None)
+        if not self.tool_calls_stripped:
+            result.pop("tool_calls_stripped", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
-                     "identity", "gateway_evidence",
+                     "identity", "gateway_evidence", "service_timing",
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message", "reasoning_off"):
+                     "error_code", "exception_class", "server_message", "answer_tokens",
+                     "reasoning_off"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2853,6 +2967,9 @@ class RequestRecord(PersistedModel):
     _budget_request_slot: int | None = PrivateAttr(default=None)
     _timeout_fixture: dict | None = PrivateAttr(default=None)
     _timing_started_monotonic: float | None = PrivateAttr(default=None)
+    # In-memory only: every model name in the reply. A gateway can name the served model in one stream event and the
+    # requested model in another, and observed_model keeps only the last.
+    _observed_models: set[str] = PrivateAttr(default_factory=set)
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
@@ -2861,6 +2978,7 @@ class RequestRecord(PersistedModel):
     _named: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
+    _service_timing_candidate: ServiceTiming | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2916,6 +3034,7 @@ class RequestRecord(PersistedModel):
     # Version 0 denotes saved records without receipt-event evidence. All times
     # below are monotonic milliseconds relative to the same request timer.
     timing_schema: int = 0
+    missing_reasons: dict[MeasurementField, MeasurementReason] = Field(default_factory=dict)
     first_token_ms: float | None = None
     first_token_reason: str | None = "Timing schema predates client content-event collection."
     output_events: list[dict[str, Any]] = Field(default_factory=list)
@@ -2955,6 +3074,8 @@ class RequestRecord(PersistedModel):
     # A saved question answered with complete tool calls, with or without text beside them.
     # The client decides this once. It stays when response bodies are not kept.
     tool_call_reply: bool = False
+    # The reply called a tool, and ``tool_calls`` no longer holds the calls because response bodies are not kept.
+    tool_calls_stripped: bool = False
     response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
@@ -2972,6 +3093,7 @@ class RequestRecord(PersistedModel):
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
     logprob_evidence: LogprobEvidence | None = None
+    answer_tokens: AnswerTokens | None = None
     tool_evaluation: ToolEvaluation | None = None
     tool_request_options: dict[str, Any] | None = None
     assistant_message: dict[str, Any] | None = None
@@ -2984,6 +3106,7 @@ class RequestRecord(PersistedModel):
     input_chars: int = 0
     requested_max_tokens: int = 0
     stream: bool = True
+    service_timing: ServiceTiming | None = None
     traffic_rate_rps: float | None = None
     traffic_class: str | None = None
     scheduled_offset_ms: float | None = None
@@ -3118,27 +3241,34 @@ class RequestRecord(PersistedModel):
         return self.stream and self.answer_reads >= 2 and self.max_stream_gap_ms is not None
 
     @property
+    def returned_tool_calls(self) -> bool:
+        """Structural events survive removal of tool names and arguments."""
+        return (self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
+                or any(event.get("kind") == "tool_call" for event in self.response_events)
+                or any(event.get("kind") == "tool_arguments" for event in self.output_events))
+
+    @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
         """Why answer-read boundary counts cannot establish generation pace."""
         if not self.valid or self.status != "completed":
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
-        if self.tool_call_reply:
-            return "tool_call", "Tool-call replies have no answer-token stream to time."
+        if self.returned_tool_calls:
+            return "tool_call", "Tool-call replies do not establish answer-token pace."
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."
             return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1:
             return "short_answer", "Reply had one answer token or fewer."
-        if self.answer_reads < 2:
-            return "single_read", "Answer arrived in fewer than two network reads."
-        if (self.first_output_ms is None or self.last_output_ms is None
+        if self.answer_reads == 1:
+            return "single_read", "Only one network read contained visible answer text."
+        if self.answer_reads < 1 and self.read_timestamps_truncated:
+            return "truncated", "Answer-read timing evidence was truncated."
+        if (self.answer_reads < 1 or self.first_output_ms is None or self.last_output_ms is None
                 or self.last_output_ms <= self.first_output_ms):
-            return "no_timing", "First/last answer times were not recorded."
-        if self.tool_calls:
-            return "tool_call", "Tool-call replies have no answer-token stream to time."
+            return "no_timing", "First/last answer times do not establish an interval."
         first, last = self.first_read_output_tokens, self.last_read_output_tokens
         if first is None or last is None or not 0 < first < last <= self.output_tokens:
             return "final_only_usage", "Token counts at the first and last answer reads were not recorded."

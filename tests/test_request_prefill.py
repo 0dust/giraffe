@@ -160,7 +160,7 @@ def test_bad_duration_keeps_correct_answers_and_omits_timing(monkeypatch, durati
 def test_malformed_saved_optional_timing_keeps_the_report_readable(tmp_path, malformed):
     path = tmp_path / "report.json"
     path.write_text(json.dumps({
-        "schema_version": "8", "run_id": "run", "started_at": "now", "finished_at": "now",
+        "schema_version": "9", "run_id": "run", "started_at": "now", "finished_at": "now",
         "overall": "pass", "manifest": {}, "requests": [{
             "id": "one", "target": "local", "fixture_id": "pack:one", "scenario": "pack_control",
             "started_at": "now", "status": "completed", "http_status": 200, "check_ids": ["correctness"],
@@ -240,7 +240,7 @@ def test_identity_request_does_not_collect_prefill_metadata(monkeypatch):
 def test_saved_timing_on_an_ineligible_request_is_unavailable(tmp_path, changes):
     path = tmp_path / "report.json"
     path.write_text(json.dumps({
-        "schema_version": "8", "run_id": "run", "started_at": "now", "finished_at": "now",
+        "schema_version": "9", "run_id": "run", "started_at": "now", "finished_at": "now",
         "overall": "pass", "manifest": {}, "requests": [{
             "id": "one", "target": "local", "fixture_id": "pack:one", "scenario": "pack_control",
             "started_at": "now", "status": "completed", "http_status": 200, "check_ids": ["correctness"],

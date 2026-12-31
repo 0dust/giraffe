@@ -12,13 +12,14 @@ from typing import Any
 from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
                      RequestPack, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
+from .message_content import content_text, without_images
 from .question_data import parse_request_pack, read_question_bytes
-from .question_stack import message_chars, tools_chars
+from .question_stack import message_chars, question_images, tools_chars
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
 INPUT_RETENTION_NOTICE = (
-    "Requests and expected answers are saved with the run. "
+    "Requests and expected answers are saved with the run. For images, only the type, size and SHA-256 are saved. "
     "Response retention applies only to model outputs."
 )
 
@@ -32,13 +33,16 @@ def load_request_pack(path: str | Path) -> RequestPack:
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Cannot read request pack: expected a local UTF-8 JSON file") from error
 
+JUDGING_NOTICE = ("AI judging runs after target traffic. Messages (without images), golden answers and generated answers "
+                  "are sent to every configured judge.")
+
 
 def pack_warnings(pack: RequestPack) -> list[str]:
     """Flag weak answer evidence without rejecting intentional copy/extraction cases."""
     return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages"
             + ("." if case.must_not_contain else "; an echo would pass.")
             for case in pack.cases if case.scorer in {"exact", "contains"}
-            and any(case.expected in (message.content or "") for message in case.messages)]
+            and any(case.expected in content_text(message.content) for message in case.messages)]
 
 
 def active_pack(config: RunConfig) -> bool:
@@ -90,10 +94,10 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
     }
 
 
-def pack_specs(config: RunConfig) -> list[RequestSpec]:
-    if not active_pack(config):
+def pack_specs(config: RunConfig, *, knee=False) -> list[RequestSpec]:
+    if not knee and not active_pack(config):
         return []
-    consumer = "load" if "load" in config.checks else "correctness"
+    consumer = "knee" if knee else "load" if "load" in config.checks else "correctness"
     effective = config.effective_check(consumer)
     cap = effective.get("max_output_tokens", config.max_output_tokens)
     check_options = config.test_options.get(consumer)
@@ -153,7 +157,7 @@ def judging_identity(config: RunConfig) -> dict[str, Any] | None:
     settings["judges"] = sorted(settings["judges"], key=lambda judge: judge["name"])
     identity = {"prompt_version": JUDGE_PROMPT_VERSION, "voting_rule": JUDGE_VOTING_RULE,
                 "settings": settings,
-                "cases": [{"fixture_id": case.fixture_id, "messages": [message.model_dump() for message in case.messages],
+                "cases": [{"fixture_id": case.fixture_id, "messages": without_images([message.model_dump() for message in case.messages]),
                            "expected": case.expected, "rubric": case.rubric}
                           for case in sorted(judged, key=lambda case: case.fixture_id)]}
     return {"sha256": _digest(identity), "prompt_version": JUDGE_PROMPT_VERSION,
@@ -233,16 +237,19 @@ def pack_summary(config: RunConfig) -> dict[str, Any]:
 
 
 def pack_preview(config: RunConfig) -> dict[str, Any]:
-    specs = pack_specs(config)
+    knee = "knee" in config.checks and config.request_source == "request_pack" and config.request_pack is not None
     active = active_pack(config)
+    specs = pack_specs(config, knee=knee and not active)
     cases = {case.fixture_id: case for case in config.request_pack.cases} if config.request_pack else {}
     summary = _pack_summary(config)
     planned = summary["planned_requests_per_target"]
     quotas = summary["per_target_request_quota"]
     judging = summary["judging"] | {"identity": judging_identity(config)}
     warnings = pack_warnings(config.request_pack) if config.request_pack else []
-    if config.request_source == "request_pack" and not active:
-        warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
+    if knee:
+        warnings.append("Knee discovery repeats all cases without scoring. Its adaptive requests are excluded from the pack subtotal.")
+    elif config.request_source == "request_pack" and not active:
+        warnings.append("Request pack is inactive: select Answer correctness, Knee discovery or Load test to exercise it.")
     if active:
         warnings.append(CACHE_NOTE)
         if not all(case.answer_checked for case in cases.values()):
@@ -254,16 +261,17 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         if set(config.checks) - {"load", "correctness"} and (config.max_requests is not None or config.max_duration_seconds is not None):
             warnings.append("Other selected checks consume additional shared request and time budget; their requests are not included in the pack subtotal.")
     if judging["active"]:
-        warnings.append("AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.")
+        warnings.append(JUDGING_NOTICE)
         if judging["readiness_errors"]:
             warnings.append("Configure at least one judge with a name, URL and model before running judge-scored cases.")
     effective_requests = {_digest({"messages": spec.messages, **_effective(spec)}) for spec in specs}
-    return {"source": config.request_source, "active": active,
-            "consumers": [check for check in ("load", "correctness") if active and check in config.checks],
+    return {"source": config.request_source, "active": active or knee,
+            "consumers": [check for check in ("load", "correctness", "knee") if (active or knee) and check in config.checks],
             "case_count": len(cases), "scorer_counts": dict(Counter(case.scorer for case in cases.values())),
             "cases": [{"fixture_id": spec.workload["case_id"], "scorer": spec.scorer,
                        "weight": cases[spec.workload["case_id"]].weight,
                        "input_chars": spec.input_chars,
+                       **({"images": images} if (images := question_images(spec.messages)) else {}),
                        "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
                                      "options": cases[spec.workload["case_id"]].options},
                        "effective": _effective(spec),

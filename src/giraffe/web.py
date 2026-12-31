@@ -67,7 +67,7 @@ from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, cond
 from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence,
+from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence, ServiceTiming,
                             RequestRecord, RunConfig, RunReport, ScaleDownMarker)
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
@@ -1277,7 +1277,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "first_read_output_tokens", "last_read_output_tokens", "read_output_tokens_source",
                                     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
                                     "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
+                                    "tool_calls_stripped",
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
+                                if record.get("tool_calls"):
+                                    request["tool_calls_stripped"] = True
                                 if isinstance(record.get("prefill"), dict) and PrefillEvidence.request_is_eligible(
                                         status=record.get("status"), http_status=record.get("http_status"),
                                         identity=record.get("identity"), scenario=record.get("scenario")):
@@ -1288,6 +1291,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     request["sent"] = value["sent"]
                                 elif type(record.get("sent")) is bool:
                                     request["sent"] = record["sent"]
+                                if "service_timing" in record:
+                                    timing = ServiceTiming.qualified(record["service_timing"], record | request)
+                                    if timing is not None:
+                                        request["service_timing"] = timing.model_dump()
                                 budget_slot = value.get("budget_request_slot")
                                 if (value.get("budget_exempt") or not isinstance(budget_slot, int)
                                         or isinstance(budget_slot, bool) or budget_slot < 0):
@@ -1324,6 +1331,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         cached["progress"].update({key: event[key] for key in (
                             "completed", "max_requests", "planned_total", "elapsed_seconds")
                             if key in event and (event[key] is None or type(event[key]) in (int, float))})
+                        knee = event.get("knee")
+                        if (isinstance(knee, dict) and isinstance(knee.get("target"), str)
+                                and all(type(knee.get(key)) is int for key in ("concurrency", "measurements"))):
+                            rate = knee.get("throughput_rps")
+                            level = knee.get("throughput_concurrency")
+                            cached["progress"]["knee"] = {
+                                "target": knee["target"], "concurrency": knee["concurrency"],
+                                "measurements": knee["measurements"],
+                                "throughput_concurrency": level if type(level) is int else None,
+                                "throughput_rps": rate if type(rate) in (float, int) and math.isfinite(rate) else None,
+                            }
+                        else:
+                            cached["progress"].pop("knee", None)
                         if event.get("event") != "timeout_warning":
                             continue
                         warning = event.get("timeout_warning")
@@ -2796,6 +2816,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         configuration = _bootstrap_config(defaults)
         resolved = ConfigDraft.model_validate(configuration)
         return {**capabilities(resolved, restart_allowed=allow_restart_command), "config": resolved.model_dump(mode="json"),
+                "browser_default_run_limits": defaults is None,
                 "baseline_configs": await run_in_threadpool(setup_baseline_configs),
                 "active_run_id": active.get("id"), "disk_active_id": await run_in_threadpool(disk_active_id), "request_plan": await run_in_threadpool(preview_plan, resolved)}
 

@@ -66,7 +66,13 @@ progress bar appear above the details so you can follow the run. Checks scored o
 end appear in the final results. Set `NO_COLOR=1` for labels without colour. Use `--verbose`
 for scrolling stage lines. Redirected output and CI also use scrolling lines.
 
-An unavailable performance value states why and what to change.
+When a performance value is unavailable, the report counts the reasons recorded
+for requests in the selected window. For example, a reply with no answer text
+and a reply that reached the client's read timestamp limit can both lack a
+last-answer time. The report counts those causes separately. If the source
+recorded no reason, the report says how many requests lack that measurement.
+The request's `missing_reasons` in `report.json` keeps these codes even when
+response text is omitted.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their
 output allowance. For a reasoning model that exhausts its budget before answering,
@@ -515,7 +521,9 @@ giraffe run --from backups/before.json
 its report was saved), or the report file it is given, and validates it like `--config`. It cannot be combined with `--config` or
 `--manifest`.
 Saved configurations keep API keys as environment-variable names, so define those
-variables first. The new run always gets its own output directory. In `report.html`,
+variables first. They do not keep [images](workloads.md#images-in-saved-questions), so a run
+whose request pack includes images also needs `--request-pack FILE` with the original questions.
+Custom fixtures are read again from their file. The new run always gets its own output directory. In `report.html`,
 **Choose checks for next run** builds this command for the checks you pick, and offers
 a portable command for people without the run folder.
 
@@ -805,6 +813,107 @@ observed values but cannot establish a confident regression verdict. Missing or
 incompatible evidence remains unknown. The standalone HTML export follows the
 same separation. Historical reports show the evidence they recorded; newly
 computed comparisons include separate acceptance and structured warning fields.
+
+### Compare exact tokens
+
+At temperature 0, a run and its baseline show whether each prompt produced the
+same tokens and, if not, the first token that differs. Use it to check whether a
+new engine build, quantization or setting changed what the model generates.
+
+```sh
+giraffe run --config examples/local.yaml --request-pack prompts.json --checks correctness --retention all --output runs/before
+giraffe run --config examples/local.yaml --request-pack prompts.json --checks correctness --retention all --output runs/after
+giraffe compare runs/after --baseline runs/before
+```
+
+Set `temperature: 0` in `request_options` or in each question's `options`. Keep
+`--retention all` for both runs: with other settings, Giraffe can still tell
+whether successful replies match, but not where they first differ.
+
+The comparison covers the correctness, JSON and context checks. It uses the token
+data returned with the replies those checks already request, so it sends nothing
+extra. A prompt is compared only when its messages, request options and
+concurrency are the same in both runs. The rest are counted as not compared. The
+model name and the options that only ask for token data may differ.
+
+Data inside an option, such as `chat_template_kwargs` or a JSON schema, has to be
+written the same way in both runs. Another key order, or `1.0` instead of `1`, can
+change the prompt or the reply, so it counts as a different request.
+
+| Result | Meaning |
+|---|---|
+| Identical | Every reply in both runs has the same token IDs. |
+| Same token bytes | The tokens spell the same bytes one by one, but Giraffe found no IDs to prove that they are the same tokens. |
+| First difference at token N | The first N − 1 tokens match. N counts from 1. When one reply is the start of the other, N is the first extra token. Without IDs it reads "First different bytes at token N". |
+| Different · position not saved | The tokens differ, but a run did not keep them. Giraffe never keeps the tokens of a reply that repeats [image data](workloads.md#images-in-saved-questions). |
+| Same tokens, different ending | The tokens match, but the finish reasons do not. |
+| Unknown | The evidence cannot settle it. The reason follows, and names the run it applies to. |
+
+A run that uses `--baseline` compares the tokens before it applies `--retention`. It
+can therefore show the position even when it does not save its own list, as long as
+the baseline kept its list. Comparing the same two runs again later gives the same
+result, but as "position not saved".
+
+Matching text is not proof of matching tokens, because different tokens can spell
+the same text. Without token IDs or exact token bytes covering the whole reply,
+the result is unknown. When a server returns only token bytes, Giraffe compares
+those. Different tokens can have the same bytes, so the result then says that it
+rests on bytes and never says "Identical". Ask for token IDs where the server offers
+them. Every list of IDs in a reply has to fit the rest of the token data, or the
+result is unknown.
+
+When both runs have IDs, only the IDs decide, so two engines can be compared. Servers
+can show a token's text with a later token, as llama.cpp does while the text may begin
+a `stop` string. For the same reason, IDs from only one run are never compared with
+bytes from the other, and the result is unknown. When the IDs match but the replies
+differ, the result is also unknown, because the servers may number tokens differently.
+
+The number of tokens listed has to equal the server's own token count, because one
+missing token makes every later position wrong. The one exception is the final stop
+token, which some servers count but do not list. Giraffe accepts one missing token
+when the reply ends normally and the request sets no stop option such as `stop`.
+The result is therefore unknown on Ollama when a request sets `stop`. It is also
+unknown when a server lists a character made of several tokens, such as some emoji,
+as one entry. Ollama does this too.
+
+The listed text also has to equal the answer. Only spaces around it and a final
+stop token can be extra. When a server sends token IDs without text, as mlx-lm does,
+only the token count is checked.
+
+Giraffe trusts the server's count. It cannot notice a token that the server neither
+shows, counts nor lists. A server that counts too few tokens and also leaves as many
+out of its list, or merges them, could still give a wrong position. No server is
+known to do that.
+
+Only plain answers are compared. A reply with a tool call, or with reasoning that the
+server returns or counts separately, is unknown, because servers do not show which
+tokens they leave out around those. To compare reasoning, have the server return it
+inside the answer: start llama.cpp with `--reasoning-format none`, or vLLM without
+`--reasoning-parser`. This does not work for mlx-lm, or when the server also reports a
+number of reasoning tokens, as SGLang does with a reasoning parser.
+
+Servers also report the stop token in different ways, so it never decides the
+result on its own. When two replies differ only in a last token that may be the
+stop token, the result is unknown. With a `stop` option, that can be any last token.
+This mostly happens when the runs use different servers.
+
+The result is information only. It never changes a check, the baseline verdict or
+the exit code, because a new quantization or build can change tokens on purpose.
+Servers can also vary at temperature 0 when requests run together, so compare two
+runs of the same build first to see how much the results vary on their own. When
+replies to one prompt differ within a run, that prompt is unknown.
+
+Servers that stream token data (`logprobs`), such as vLLM, SGLang and Ollama, need
+no extra options for plain-text requests. Set these `request_options` in other
+cases:
+
+| Server or request | Options |
+|---|---|
+| llama.cpp | `logprobs: true`, `top_logprobs: 1` |
+| mlx-lm | `logprobs: true`, with `stream: false` in the run configuration |
+| Structured output, or `stream: false` | `logprobs: true` |
+| Token IDs from vLLM | `return_token_ids: true` |
+| Token IDs from SGLang | `return_output_ids_in_sglext: true` |
 
 ## Previous wrong answers
 

@@ -28,6 +28,7 @@ _SCENARIOS = {
     "short": ("Short requests", "serving"),
     "long": ("Long requests", "serving"),
     "generation": ("Generation speed", "generation"),
+    "knee": ("Knee discovery", "knee"),
     "context": ("Long-context recall", "context"),
     "correctness": ("Answer correctness", "correctness"),
     "json": ("Structured JSON", "json"),
@@ -181,6 +182,7 @@ _PURPOSES = {
     "gateway_policy": "Observes declared identity quotas or priority reservations and continued peer service.",
     "gateway_attribution": "Compares marked identity requests with read-only gateway token attribution.",
     "multi_user": "Measures each persistent user over the same window while sharing request slots.",
+    "knee": "Measures throughput and latency as concurrency changes to find a plateau.",
     "scale_down": "Observe active answers and continued traffic across one external replica removal.",
     "load": "Measures selected request shapes under maintained concurrency, arrivals or bursts; compares delivery and per-response criteria.",
     "access": "Checks that the server is reachable and can answer a request.",
@@ -262,14 +264,16 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
             parameters[key] = details[key]
     if scenario == "pack_loaded" and parameters.get("concurrency"):
         condition["label"] = repeat_pass_label(parameters["concurrency"])
+    if scenario == "knee":
+        # The adaptive condition spans multiple levels. A group's concurrency
+        # belongs to its individual requests, not the whole curve.
+        parameters.pop("concurrency", None)
     if "output_tokens" not in parameters and workload.get("requested_output_tokens") is not None:
         parameters["output_tokens"] = workload["requested_output_tokens"]
     if details.get("requested_input_tokens") is not None:
         parameters["input_tokens_target"] = details["requested_input_tokens"]
     elif workload.get("requested_input_tokens") is not None:
         parameters["input_tokens_approx"] = workload["requested_input_tokens"]
-    elif parameters.get("input_chars") is not None:
-        parameters["input_tokens_approx"] = (parameters["input_chars"] + 3) // 4
     rate = workload.get("rate_rps", workload.get("requests_per_second", workload.get("traffic_rate_rps")))
     if rate is not None:
         parameters["rate_rps"] = rate
@@ -389,6 +393,9 @@ def planned_conditions(config: Any, *,
                 add(identifier, count, "exact" if count is not None else "unknown", workload)
                 if point["pattern"] in {"concurrent", "interference"}:
                     scenarios[identifier]["planned_reason"] = "Unknown — duration-based"
+    if "knee" in selected:
+        add("knee")
+        scenarios["knee"]["planned_reason"] = "Unknown — adaptive"
     if "multi_user" in selected and config.multi_user:
         from .multi_user import _planned_observation
 
@@ -509,6 +516,8 @@ def condition_aggregate(summary: Mapping[str, Any], *, verdict: str | None = Non
     concurrency = parameters.get("concurrency", condition.get("level"))
     description = f"{rate:g} requests/s" if isinstance(rate, (int, float)) else (
         f"{concurrency:,} at once" if isinstance(concurrency, int) else "Concurrency not recorded")
+    if condition.get("check") == "knee":
+        description = "Adaptive"
     return {**dict(summary), "condition_id": condition.get("id"), "check_id": condition.get("check"),
             "name": condition.get("label") or condition.get("id"), "concurrency_description": description,
             "aggregate_status": status, "status": status, "lifecycle_status": summary.get("status"),

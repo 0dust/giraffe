@@ -3610,7 +3610,7 @@ def test_judging_waits_for_every_target_telemetry_and_monitor(client, monkeypatc
 
         snapshots = []
 
-        async def evaluate(config, records, specs, *, stop_event=None, progress=None):
+        async def evaluate(config, records, specs, *, stop_event=None, progress=None, **kwargs):
             assert set(client.closed) == closed_telemetry == {"one", "two"}
             assert monitor_done.is_set() and client.active == 0
             snapshots.extend((r.id, r.dispatch_ms, r.completed_ms, r.elapsed_ms) for r in records)
@@ -3718,7 +3718,7 @@ def test_cancelling_evaluation_preserves_partial_report(monkeypatch, external_ca
 
         started, stopped = asyncio.Event(), asyncio.Event()
 
-        async def evaluate(config, records, specs, *, stop_event=None, progress=None):
+        async def evaluate(config, records, specs, *, stop_event=None, progress=None, **kwargs):
             records[0].score = True
             started.set()
             await stop_event.wait()
@@ -3836,12 +3836,14 @@ def test_live_request_events_keep_identity_and_exclude_response_bodies(monkeypat
                     "completed_ms", "timing_start_ms", "timing_schema", "first_token_ms", "first_reasoning_ms",
                     "last_output_ms", "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",
                     "first_read_answer_chars", "first_read_output_tokens", "last_read_output_tokens",
-                    "read_output_tokens_source",
+                    "read_output_tokens_source", "missing_reasons",
                                       "max_stream_gap_ms", "input_tokens", "output_tokens",
                     "completion_tokens", "reasoning_tokens", "cached_prompt_tokens", "finish_reason"}
             assert not {"output", "reasoning", "tool_calls", "assistant_message", "evaluation",
                         "logprob_evidence", "content_reads", "reasoning_reads", "output_events"} & record.keys()
-            assert all(not isinstance(value, (dict, list)) for key, value in record.items() if key != "check_ids")
+            assert record["missing_reasons"] == by_id[record["id"]].missing_reasons == {"scheduled_ms": "not_scheduled"}
+            assert all(not isinstance(value, (dict, list)) for key, value in record.items()
+                       if key not in {"check_ids", "missing_reasons"})
             for field in ["dispatch_ms", "completed_ms", "timing_schema", "output_tokens", "first_token_ms"]:
                 assert record[field] == getattr(by_id[record["id"]], field)
             assert event["request_counts"]["available"] is True
@@ -4580,7 +4582,7 @@ def test_dropped_offer_progress_survives_traffic_into_judging(client, monkeypatc
         schedule = [{"offset_seconds": offset, "shape": "short_short", "origin": "constant", "burst_index": None} for offset in [0, .001, .002]]
         monkeypatch.setattr(load_test, "planned_arrivals", lambda *_: (schedule, False))
 
-        async def evaluate(config, records, specs, *, stop_event=None, progress=None):
+        async def evaluate(config, records, specs, *, stop_event=None, progress=None, **kwargs):
             progress({"event": "judging_started", "judge_calls_total": len(records)})
             for record in records:
                 record.score = True

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from giraffe import clock, reason_codes as rc
 from giraffe.cancellation_recipe import server_request_bound
 from giraffe.engines import ENGINES, PROFILE_ENGINES
+from giraffe.message_content import without_quoted_images
 from giraffe.models import Reason, RequestRecord
 from giraffe.ollama_cancellation import ISOLATION_PREREQUISITE, isolation_declared
 from giraffe.request_outcome import request_outcome
@@ -526,7 +527,8 @@ async def exercise(run, target, client, fixtures) -> None:
                             break
                     else:
                         for row in rows:
-                            match = evaluate(record, row, started, options["cleanup_seconds"], runtime)
+                            # The IDs of the record are already without image data.
+                            match = evaluate(record, without_quoted_images(row, run.images), started, options["cleanup_seconds"], runtime)
                             if match:
                                 break
                     if match:

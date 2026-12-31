@@ -18,9 +18,10 @@ from rich.text import Text
 from . import clock, states
 from .conditions import condition_for, request_result_text, request_status
 from .display_format import elapsed, number
+from .message_content import content_text, image_count, images_label
 from .models import RequestRecord, RunConfig, RunReport
 from .summary_text import progress_stage_title
-from .terminal_summary import ProgressLines, Terminal
+from .terminal_summary import ProgressLines, Terminal, knee_progress_line
 
 
 @dataclass
@@ -59,8 +60,9 @@ class FailureInspection:
             return [*lines, "Prompt and answer excerpts hidden by --retention none."]
         evaluation = record.evaluation
         if evaluation:
-            prompt = next((m.get("content") for m in reversed(evaluation.messages)
-                           if m.get("role") == "user" and isinstance(m.get("content"), str)), None)
+            content = next((m.get("content") for m in reversed(evaluation.messages) if m.get("role") == "user"), None)
+            images = image_count(content)
+            prompt = (f"[{images_label(images)}] " if images else "") + content_text(content)
             if prompt:
                 lines.append("Prompt  " + _excerpt(prompt))
             if evaluation.expected_provided:
@@ -92,6 +94,7 @@ class LiveProgress:
         self.activity = (0, None, None)
         self.active_condition = None
         self.condition_progress = None
+        self.knee_progress = None
         self.request_reasons: dict[tuple[str, str], FailedRequest] = {}
         self.inspection: FailureInspection | None = None
         self.keyboard_enabled = False
@@ -225,6 +228,7 @@ class LiveProgress:
         if kind in {"request_started", "request_completed", "run_finished"}:
             self._track_activity(kind, target, event.get("request_slot"))
         self.completed = event.get("completed", self.completed)
+        self.knee_progress = event.get("knee")
         row = event.get("condition_summary") or {}
         condition_id = event.get("condition_id") or row.get("condition_id")
         condition = (target, condition_id) if condition_id else None
@@ -437,7 +441,7 @@ class LiveProgress:
     def rerun_hint(self, source: Path, *, skip_preflight: bool) -> str | None:
         if not self.scored or not self.inspection:
             return None
-        from .report_export import display_path
+        from .report_export import ORIGINAL_QUESTIONS_FLAG, display_path
 
         check = self.inspection.check
         cmd = "giraffe run --from " + display_path(source)
@@ -445,6 +449,8 @@ class LiveProgress:
         if check and self._can_rerun_check(check):
             cmd += " --checks " + check
             label = "Rerun this check"
+        if self.config.request_source == "request_pack" and self.config.request_pack.has_images:
+            cmd += " " + ORIGINAL_QUESTIONS_FLAG
         if skip_preflight:
             cmd += " --skip-preflight"
         return f"{label}: {cmd}"
@@ -499,7 +505,9 @@ class LiveProgress:
                 activity += f" · last completion {elapsed(max(0, now - last))} ago"
             lines.append(Text(self.term.render([activity])))
         progress = self.condition_progress
-        if progress:
+        if knee := self.knee_progress:
+            lines.append(Text(self.term.render([knee_progress_line(knee)])))
+        elif progress:
             done, total = progress
             bar = Table.grid(padding=(0, 1))
             bar.add_row(ProgressBar(total=total, completed=done, width=20, complete_style="cyan",

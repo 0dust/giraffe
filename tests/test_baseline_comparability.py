@@ -122,7 +122,7 @@ def test_older_counting_pair_with_different_retention_is_not_comparable():
             item.pop("outcome", None)
         return RunReport.model_validate(data)
 
-    assert saved("x", True).schema_version == "8"
+    assert saved("x", True).schema_version == "9"
     assert saved("x", True).manifest["outcome_counting_version"] == 1
     result = compare_baseline(saved("current", False), saved("baseline", True))
     target = result.baseline["targets"][0]
@@ -605,7 +605,12 @@ def test_recovery_missing_phase_evidence_is_unknown(mutate_current, mutate_basel
     ("request_hash", None, "current", "user_delivery_incomplete", "current"),
     ("request_hash", None, "baseline", "user_delivery_incomplete", "baseline"),
     ("input_tokens", None, "current", "user_delivery_incomplete", "current"),
-], ids=["match", "hash_differs", "hash_missing_current", "hash_missing_baseline", "tokens_missing_current"])
+    ("input_tokens", None, "baseline", "user_delivery_incomplete", "baseline"),
+    ("output_tokens", 200, "current", "user_delivery_differs", None),
+    ("output_tokens", None, "current", "user_delivery_incomplete", "current"),
+    ("output_tokens", None, "baseline", "user_delivery_incomplete", "baseline"),
+], ids=["match", "hash_differs", "hash_missing_current", "hash_missing_baseline", "tokens_missing_current",
+        "tokens_missing_baseline", "output_differs", "output_missing_current", "output_missing_baseline"])
 def test_live_history_missing_evidence_is_unknown(field, value, mutated, code, side):
     from tests.test_multi_user_reporting import live_user_report
 
@@ -721,8 +726,10 @@ def test_live_history_unpositioned_turns_never_confirm_a_difference():
     ((("current", 0, "drop"), ("current", -1, "halve")), "user_fairness_differs", None),
     ((("current", 0, "halve"), ("current", -1, "drop")), "user_fairness_differs", None),
     ((("baseline", 0, "drop"), ("current", -1, "halve")), "user_fairness_differs", None),
+    ((("current", 0, "drop"), ("current", 0, "tokens")), "user_fairness_differs", None),
 ], ids=["match", "changed_only", "missing_current", "missing_baseline", "missing_first_changed_later",
-        "changed_first_missing_later", "missing_baseline_changed_current"])
+        "changed_first_missing_later", "missing_baseline_changed_current",
+        "missing_and_changed_for_one_user"])
 def test_fairness_confirmed_difference_beats_missing_exposure(changes, code, side):
     from giraffe.multi_user_metrics import summarize
     from tests.test_multi_user_reporting import user_report
@@ -739,8 +746,12 @@ def test_fairness_confirmed_difference_beats_missing_exposure(changes, code, sid
     previous.checks[0].metrics["multi_user"] = summarize(source, previous.requests)
     current = previous.model_copy(deep=True)
     for run, index, change in changes:
-        users = (current if run == "current" else previous).checks[0].metrics["multi_user"]["windows"][0]["fairness"]["users"]
-        sample = users[index]
+        report = current if run == "current" else previous
+        sample = report.checks[0].metrics["multi_user"]["windows"][0]["fairness"]["users"][index]
+        if change == "tokens":
+            _set_requests([record for record in report.requests
+                           if record.workload["user_id"] == sample["user_id"]], {"input_tokens": 400})
+            continue
         sample["active_exposure_ms"] = None if change == "drop" else sample["active_exposure_ms"] / 2
     target = compare_baseline(current, previous).baseline["targets"][0]
     if code is None:
@@ -762,3 +773,489 @@ def test_counting_version_is_declared_by_the_code_that_counted():
     data = json.loads(built.model_dump_json())
     del data["manifest"]["outcome_counting_version"]
     assert RunReport.model_validate(data).manifest["outcome_counting_version"] == 1
+
+
+# Work evidence on individual requests: a recorded difference, or evidence only one run lacks (#244).
+_STREAM = "Requested stream logprobs or usage options differ or lack matching evidence."
+_NO_FLAGS = {"requested_stream_logprobs": None, "requested_stream_usage": None, "request_hash": None}
+
+
+def _set_requests(records, change):
+    for record in records:
+        for field, value in change.items():
+            setattr(record, field, value)
+
+
+def _stream_load_report():
+    from tests.test_load_test_baseline import arrival_report
+
+    report = arrival_report(count=5)
+    _set_requests(report.requests, {"stream": True, "requested_stream_logprobs": True,
+                                    "requested_stream_usage": True, "request_hash": "same-payload"})
+    return report
+
+
+def _point_requests(report, rate=50):
+    return [record for record in report.requests if record.load_point["rate"] == rate]
+
+
+@pytest.mark.parametrize("current_changes,baseline_changes,comparability", [
+    ({}, {}, None),
+    ({}, {5: {**_NO_FLAGS, "request_hash": "same-payload"}}, None),
+    ({5: {"requested_stream_logprobs": False}}, {}, "not_comparable"),
+    ({5: {"requested_stream_usage": False}}, {}, "not_comparable"),
+    ({5: _NO_FLAGS}, {}, "unknown"),
+    ({}, {5: _NO_FLAGS}, "unknown"),
+    ({5: _NO_FLAGS}, {1: _NO_FLAGS}, "unknown"),
+    ({5: {"requested_stream_usage": False}}, {1: _NO_FLAGS}, "not_comparable"),
+    ({2: {"requested_stream_usage": False}}, {1: _NO_FLAGS}, "not_comparable"),
+    ({1: {"requested_stream_usage": False}}, {1: _NO_FLAGS}, "unknown"),
+], ids=["match", "same_payload_hash", "logprobs_differ", "usage_differs", "missing_current", "missing_baseline",
+        "missing_both", "all_changed_one_missing", "more_changed_than_missing", "missing_could_match"])
+def test_load_point_separates_missing_stream_options_from_changed_ones(
+        current_changes, baseline_changes, comparability):
+    current, previous = _stream_load_report(), _stream_load_report()
+    for run, changes in ((current, current_changes), (previous, baseline_changes)):
+        for count, change in changes.items():
+            _set_requests(_point_requests(run)[:count], change)
+    if any("requested_stream_usage" in change and change["requested_stream_usage"] is False
+           for change in current_changes.values()):
+        _set_requests(current.requests, {"request_hash": "current-payload"})
+    baseline = compare_baseline(current, previous).baseline
+    target = baseline["targets"][0]
+    unchanged, point = target["load_test"]["points"]
+    assert unchanged["acceptance_change"] == "unchanged_accepted" and "comparability" not in unchanged
+    assert baseline["comparability"] == target["comparability"] == (comparability or "comparable")
+    assert target["reasons"] == []
+    if comparability is None:
+        assert point["acceptance_change"] == "unchanged_accepted" and "comparability" not in point
+    else:
+        assert (point["acceptance_change"], point["reason"], point["comparability"]) == (
+            "work_changed", _STREAM, comparability)
+
+
+def test_load_point_stream_options_differ_when_no_assignment_of_a_missing_request_matches():
+    current, previous = _stream_load_report(), _stream_load_report()
+    for run in (current, previous):
+        for index, record in enumerate(_point_requests(run)):
+            _set_requests([record], {"requested_stream_usage": index < 2, "request_hash": f"payload-{index < 2}"})
+    extra = _point_requests(current)[0].model_copy(update={"id": "extra", **_NO_FLAGS})
+    current.requests.append(extra)
+    point = current.checks[0].metrics["points"][1]
+    point.update(dispatched=6, scheduled=6, request_ids=[*point["request_ids"], "extra"])
+    # Two of five requests ask for usage in the baseline; no choice for the sixth makes that share.
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert target["load_test"]["points"][1]["reason"] == _STREAM
+    assert target["comparability"] == "not_comparable"
+
+
+def test_load_point_with_changed_work_outweighs_a_point_missing_evidence():
+    current, previous = _stream_load_report(), _stream_load_report()
+    _set_requests(_point_requests(previous), _NO_FLAGS)
+    _set_requests(_point_requests(current, rate=10), {"input_chars": 999})
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert [point["comparability"] for point in target["load_test"]["points"]] == ["not_comparable", "unknown"]
+    assert target["comparability"] == "not_comparable"
+
+
+def test_load_point_with_missing_request_records_is_unknown():
+    current, previous = _stream_load_report(), _stream_load_report()
+    current.requests.remove(_point_requests(current)[0])
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert target["load_test"]["points"][1]["comparability"] == target["comparability"] == "unknown"
+
+
+def _user_requests(report, user="user-05"):
+    return [record for record in report.requests if record.workload["user_id"] == user]
+
+
+def _resummarize(report):
+    from giraffe.multi_user_metrics import summarize
+
+    summary = summarize(report.observations["targets"]["local"]["multi_user"], report.requests)
+    report.checks[0].metrics["multi_user"] = summary
+    report.checks[0].status = report.overall = summary["status"]
+    return report
+
+
+def _summarized_user_report(criteria, *, prepare=lambda report: None):
+    from tests.test_multi_user_reporting import user_report
+
+    report = user_report()
+    settings = report.manifest["config"]["multi_user"]
+    settings["pass_criteria"].update(criteria)
+    source = report.observations["targets"]["local"]["multi_user"]
+    source["settings"] = settings
+    prepare(report)
+    return _resummarize(report)
+
+
+def _streamed_user_report(ratio=None):
+    def prepare(report):
+        for record in report.requests:
+            _set_requests([record], {
+                "stream": True, "requested_stream_logprobs": True, "requested_stream_usage": True,
+                "request_hash": record.id, "answer_chunks": 3, "answer_reads": 3, "last_output_ms": 90})
+    return _summarized_user_report({"max_throughput_ratio": ratio}, prepare=prepare)
+
+
+def _codes(target):
+    return [(detail["code"], detail.get("side")) for detail in target["reason_details"]]
+
+
+@pytest.mark.parametrize("ratio", [None, 1.1], ids=["delivery", "fairness"])
+@pytest.mark.parametrize("current_change,baseline_change,known,side", [
+    ({}, {}, None, None),
+    ({}, {**_NO_FLAGS, "request_hash": "keep"}, None, None),
+    ({}, {"requested_stream_usage": False}, True, None),
+    ({"requested_stream_logprobs": False}, {}, True, None),
+    (_NO_FLAGS, {}, False, "current"),
+    ({}, _NO_FLAGS, False, "baseline"),
+    ({"input_tokens": 400}, _NO_FLAGS, True, None),
+    ({"input_tokens": None}, _NO_FLAGS, False, None),
+], ids=["match", "same_payload_hash", "usage_differs", "logprobs_differ", "missing_current", "missing_baseline",
+        "tokens_differ_flags_missing", "each_run_lacks_something"])
+def test_user_delivery_and_fairness_separate_missing_request_evidence(
+        ratio, current_change, baseline_change, known, side):
+    current, previous = _streamed_user_report(ratio), _streamed_user_report(ratio)
+    for run, change in ((current, current_change), (previous, baseline_change)):
+        change = {key: value for key, value in change.items() if value != "keep"}
+        _set_requests(_user_requests(run), change)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    if known is None:
+        assert target["reasons"] == [] and target["comparability"] == "comparable"
+        return
+    # Token counts change fairness work, while in-window delivery only requires the same requests.
+    expected = [("user_delivery_differs" if known else "user_delivery_incomplete", side)]
+    if ratio is not None:
+        expected.append(("user_fairness_differs" if known else "user_fairness_unknown", side))
+    if "input_tokens" in current_change:
+        expected[0] = ("user_delivery_incomplete", "baseline")
+    assert _codes(target) == expected
+    assert target["comparability"] == states.worst_baseline_comparability(
+        [states.BASELINE_REASON_CODES[code] for code, _ in expected])
+
+
+def _late_user_report(late):
+    def prepare(report):
+        for record in _user_requests(report) if late else []:
+            record.completed_ms = 10100
+            record.elapsed_ms = record.completed_ms - record.dispatch_ms
+    return _summarized_user_report({"min_output_tokens_per_second": 1}, prepare=prepare)
+
+
+@pytest.mark.parametrize("current_change,baseline_change,known,side", [
+    ({}, {}, None, None),
+    ({"input_tokens": 200}, {}, True, None),
+    ({"output_tokens": 200}, {}, True, None),
+    ({"input_tokens": None}, {}, False, "current"),
+    ({}, {"input_tokens": None}, False, "baseline"),
+    ({"output_tokens": None}, {}, False, "current"),
+    ({}, {"output_tokens": None}, False, "baseline"),
+    ({"output_tokens": None}, {"output_tokens": None}, False, None),
+    ({"output_tokens": None, "input_tokens": 200}, {}, True, None),
+    ({"output_tokens": None}, {"input_tokens": 200}, True, None),
+], ids=["match", "input_differs", "output_differs", "input_missing_current", "input_missing_baseline",
+        "output_missing_current", "output_missing_baseline", "output_missing_both",
+        "output_missing_input_differs", "missing_and_differs_on_opposite_runs"])
+def test_drained_work_separates_missing_tokens_from_changed_tokens(current_change, baseline_change, known, side):
+    current, previous = _late_user_report(True), _late_user_report(False)
+    _set_requests(_user_requests(current), current_change)
+    _set_requests(_user_requests(previous), baseline_change)
+    baseline = compare_baseline(current, previous).baseline
+    target = baseline["targets"][0]
+    if known is None:
+        assert target["reasons"] == [] and baseline["status"] == "fail"
+        assert baseline["comparability"] == "comparable"
+        return
+    code = "user_delivery_differs" if known else "user_delivery_incomplete"
+    prefix = "Multi-user user-05 at 5 users: "
+    assert target["reasons"] == [
+        prefix + "Observed work including drained requests differs or lacks token evidence.",
+        prefix + "Work behind the selected acceptance criteria differs or lacks evidence."]
+    assert _codes(target) == [(code, side)] * 2
+    assert baseline["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+@pytest.mark.parametrize("missing,known", [(1, True), (3, True), (4, False)])
+def test_one_missing_token_count_does_not_hide_a_changed_median(missing, known):
+    current, previous = _late_user_report(True), _late_user_report(False)
+    _set_requests(_user_requests(current), {"output_tokens": 20})
+    _set_requests(_user_requests(current)[:missing], {"output_tokens": None})
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    # The baseline median is 100. With four of eight counts missing, the current one could be too.
+    assert _codes(target) == [("user_delivery_differs", None) if known else
+                              ("user_delivery_incomplete", "current")] * 2
+
+
+def _scheduled_user_report(*, slow=False, prepare=lambda report: None):
+    def scheduled(report):
+        source = report.observations["targets"]["local"]["multi_user"]
+        window = source["windows"][0]
+        source["settings"]["scenarios"] = ["arrivals"]
+        window.update(scenario="arrivals", role="arrivals", offer_accounting={
+            "planned": len(report.requests), "offered": len(report.requests), "dispatched": len(report.requests)})
+        for record in report.requests:
+            record.workload.update(scenario="arrivals", role="arrivals", population=window["population"])
+        for record in _user_requests(report) if slow else []:
+            record.elapsed_ms = 500
+            record.completed_ms = record.dispatch_ms + record.elapsed_ms
+        prepare(report)
+    return _summarized_user_report({"max_completion_ms": 200}, prepare=scheduled)
+
+
+@pytest.mark.parametrize("cap,known", [(200, True), (100, False)])
+def test_missing_usage_does_not_hide_a_changed_output_cap_behind_a_missed_deadline(cap, known):
+    current, previous = _scheduled_user_report(), _scheduled_user_report()
+    for run in (current, previous):
+        _set_requests(_user_requests(run), {"requested_max_tokens": 100})
+        _user_requests(run)[0].output_tokens = None
+    late = _user_requests(current)[-1]
+    late.elapsed_ms, late.completed_ms = 10100 - late.dispatch_ms, 10100
+    late.requested_max_tokens = cap
+    _resummarize(current)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    row, = [row for row in target["comparisons"] if row["metric"] == "user_acceptance"]
+    assert row["status"] == "inconclusive"
+    assert [detail["code"] for detail in target["reason_details"] if detail["text"] == row["reason"]] == [
+        "user_delivery_differs" if known else "user_delivery_incomplete"]
+    assert target["comparability"] == ("not_comparable" if known else "unknown")
+
+
+def test_incomplete_drained_work_does_not_confirm_a_changed_mix():
+    def mixed(report):
+        for index, record in enumerate(_user_requests(report)):
+            record.fixture_id = f"question-{index % 2}"
+
+    def mostly_late(report):
+        mixed(report)
+        for record in _user_requests(report)[3:]:
+            record.completed_ms = 10100
+            record.elapsed_ms = record.completed_ms - record.dispatch_ms
+
+    current, previous = _scheduled_user_report(prepare=mostly_late), _scheduled_user_report(prepare=mixed)
+    current.requests.remove(_user_requests(current)[-1])
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    text = "Multi-user user-05 at 5 users: Complete admitted work including drained requests is missing."
+    assert [(detail["code"], detail.get("side")) for detail in target["reason_details"] if detail["text"] == text] == [
+        ("user_delivery_incomplete", "current")]
+
+
+@pytest.mark.parametrize("current_change,baseline_change,known,side", [
+    ({}, {}, None, None),
+    ({"output_tokens": 200}, {}, True, None),
+    ({"input_tokens": None, "output_tokens": None}, {}, False, "current"),
+    ({}, {"input_tokens": None, "output_tokens": None}, False, "baseline"),
+    ({"input_tokens": None, "output_tokens": None}, {"input_tokens": None, "output_tokens": None}, False, None),
+    ({"input_tokens": 400, "output_tokens": None}, {}, True, None),
+], ids=["match", "output_differs", "missing_current", "missing_baseline", "endpoint_reports_no_usage",
+        "input_differs_output_missing"])
+def test_slowdown_without_token_counts_is_not_reported_as_changed_work(current_change, baseline_change, known, side):
+    """An endpoint that reports no usage does the same work in both runs; only the counts are missing."""
+    current, previous = _scheduled_user_report(slow=True), _scheduled_user_report()
+    _set_requests(_user_requests(current), current_change)
+    _set_requests(_user_requests(previous), baseline_change)
+    baseline = compare_baseline(current, previous).baseline
+    target = baseline["targets"][0]
+    assert baseline["acceptance"] == {"baseline": "pass", "current": "fail"}
+    text = "Multi-user user-05 at 5 users: Observed work behind timing acceptance differs or lacks evidence."
+    if known is None:
+        assert text not in target["reasons"] and baseline["status"] == "fail"
+        return
+    code = "user_delivery_differs" if known else "user_delivery_incomplete"
+    assert [(detail["code"], detail.get("side")) for detail in target["reason_details"] if detail["text"] == text] == [
+        (code, side)]
+    assert baseline["comparability"] == states.BASELINE_REASON_CODES[code]
+
+
+def test_live_turn_recorded_twice_cannot_confirm_a_difference():
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    turns = _user_requests(current)
+    turns[2].workload.update(conversation_sequence=1, turn_id=0)  # Repeats turns[0] with another history.
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert _codes(target) == [("user_delivery_incomplete", "current")]
+
+
+@pytest.mark.parametrize("change,known", [
+    ({"input_tokens": 400}, True), ({}, False)], ids=["extra_inputs_differ", "output_missing_only"])
+def test_extra_live_repetition_without_output_does_not_hide_changed_inputs(change, known):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    for record in _user_requests(current)[4:]:
+        current.requests.remove(record)
+    extra = _user_requests(previous)[4:]
+    _set_requests(extra, change)
+    extra[-1].output_tokens = None
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert _codes(target) == [("user_delivery_differs", None) if known else ("user_delivery_incomplete", "baseline")]
+
+
+@pytest.mark.parametrize("missing,extra,known", [
+    ({}, {"request_hash": "unseen"}, True), ({}, {}, False),
+    ({"input_tokens": None}, {"request_hash": "unseen"}, True), ({"input_tokens": None}, {}, False)], ids=[
+    "unseen_history", "could_repeat", "unseen_history_missing_witness", "could_repeat_missing_witness"])
+def test_missing_live_output_only_covers_turns_it_could_match(missing, extra, known):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    for run in (current, previous):
+        for record in _user_requests(run):
+            turn = record.workload["turn_id"]
+            record.workload["task_type"] = "chat"
+            _set_requests([record], {"request_hash": f"turn-{turn}", "input_tokens": 100 + turn})
+    for record in _user_requests(current)[2:]:
+        current.requests.remove(record)
+    _set_requests(_user_requests(current)[:1], missing)
+    # Only the last repetition's final output is missing. It says nothing about the other first turns.
+    repetitions = _user_requests(previous)[2:]
+    repetitions[-1].output_tokens = None
+    _set_requests([record for record in repetitions if record.workload["turn_id"] == 0], extra)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    side = None if missing else "baseline"
+    assert _codes(target) == [("user_delivery_differs", None) if known else ("user_delivery_incomplete", side)]
+    assert target["comparability"] == ("not_comparable" if known else "unknown")
+
+
+@pytest.mark.parametrize("current_is_longer", [False, True])
+@pytest.mark.parametrize("output,matches", [
+    (81, {False: True, True: False}), (119, {False: True, True: True}), (121, {False: False, True: True})])
+def test_extra_live_turns_keep_the_baseline_as_the_tolerance_denominator(output, matches, current_is_longer):
+    from giraffe.reporting import _live_input_work_changed
+    from tests.test_multi_user_reporting import live_user_report
+
+    turns = [record for record in _user_requests(live_user_report()) if record.workload["turn_id"] == 0][:2]
+    for record in turns:
+        record.workload["task_type"] = "chat"
+        _set_requests([record], {"request_hash": "turn-0", "output_tokens": 100, "completion_tokens": None})
+    single = turns[0].model_copy(deep=True)
+    # The lone turn is within or outside 20% of the first repetition; the extra repetition equals it exactly.
+    _set_requests([single, turns[1]], {"output_tokens": output})
+    runs = (turns, [single]) if current_is_longer else ([single], turns)
+    assert (_live_input_work_changed(*runs, 20, compare_output=True) is None) is matches[current_is_longer]
+
+
+def test_matching_extra_live_turns_does_not_scan_every_recorded_turn():
+    from giraffe.reporting import _live_input_work_changed
+    from tests.test_multi_user_reporting import live_user_report
+
+    class Text(str):
+        compared = 0
+
+        def __eq__(self, other):
+            Text.compared += 1
+            return str.__eq__(self, other)
+
+        __hash__ = str.__hash__
+
+    template = _user_requests(live_user_report())[0]
+    runs = []
+    for count in (100, 200):
+        run = []
+        for index in range(count):
+            record = template.model_copy(deep=True, update={"id": f"{count}-{index}"})
+            record.workload.update(task_type="chat", conversation_sequence=index + 1)
+            record.request_hash = Text(f"history-{index % 100}")
+            run.append(record)
+        runs.append(run)
+    assert _live_input_work_changed(*runs, 20, compare_output=True) is None
+    # 100 extra turns against 100 recorded ones: a scan needs 10,000 comparisons.
+    assert Text.compared < 2_000
+
+
+def test_missing_live_hash_does_not_hide_different_recorded_turns():
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    turns = _user_requests(current)
+    turns[0].request_hash = None
+    turns[-1].workload["conversation_sequence"] = 9
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert _codes(target) == [("user_delivery_differs", None)]
+
+
+def test_matched_recovery_difference_outweighs_another_request_without_identity():
+    current, previous = _recovery_report(), _recovery_report()
+    ids = _recovery_user(current)["lighter_request_ids"]
+    lighter = [record for record in current.requests if record.id in ids]
+    del lighter[0].workload["matched_work_sha256"]
+    missing = compare_baseline(current, previous).baseline["targets"][0]
+    assert _codes(missing) == [("user_delivery_incomplete", "current")]
+    lighter[-1].input_tokens *= 3
+    changed = compare_baseline(current, previous).baseline["targets"][0]
+    assert ("user_delivery_differs", None) in _codes(changed)
+
+
+@pytest.mark.parametrize("changed,expected", [(0, (False, "current")), (1, (True, None))])
+def test_recovery_request_without_identity_accounts_for_only_one_unmatched_request(changed, expected):
+    from giraffe.reporting import _matched_recovery_work_changed
+
+    report = _recovery_report()
+    ids = _recovery_user(report)["lighter_request_ids"]
+    previous = [record for record in report.requests if record.id in ids]
+    current = [record.model_copy(deep=True) for record in previous]
+    del current[0].workload["matched_work_sha256"]
+    for record in current[1:1 + changed]:
+        record.workload["matched_work_sha256"] = "f" * 64
+    assert _matched_recovery_work_changed(current, previous, 10) == expected
+
+
+def test_recovery_timing_without_a_clock_does_not_confirm_changed_work():
+    from giraffe.reporting import _recovery_timing_work_changed
+
+    user = _recovery_user(_recovery_report())
+    records = {record.id: record for record in _recovery_report().requests}
+    previous = [records[rid] for rid in user["lighter_request_ids"]]
+    current = [record.model_copy(deep=True) for record in previous]
+    assert _recovery_timing_work_changed(current, previous, 10, first_answer=True) is None
+    current[0].first_output_ms = None
+    assert _recovery_timing_work_changed(current, previous, 10, first_answer=True) == (False, "current")
+    current[1].input_tokens *= 5
+    assert _recovery_timing_work_changed(current, previous, 10, first_answer=True) == (True, None)
+
+
+def _issue_load():
+    current, previous = _stream_load_report(), _stream_load_report()
+    _set_requests(_point_requests(previous), _NO_FLAGS)
+    return current, previous, []
+
+
+def _issue_drain():
+    current, previous = _late_user_report(True), _late_user_report(False)
+    _set_requests(_user_requests(current), {"output_tokens": None})
+    return current, previous, [("user_delivery_incomplete", "current")] * 2
+
+
+def _issue_flags(ratio=None):
+    current, previous = _streamed_user_report(ratio), _streamed_user_report(ratio)
+    _set_requests(_user_requests(previous), _NO_FLAGS)
+    return current, previous, [("user_delivery_incomplete", "baseline")]
+
+
+def _issue_fairness():
+    current, previous, codes = _issue_flags(1.1)
+    return current, previous, [*codes, ("user_fairness_unknown", "baseline")]
+
+
+@pytest.mark.realtime(reason="drives the loopback web app")
+@pytest.mark.parametrize("case", [_issue_load, _issue_drain, _issue_flags, _issue_fairness])
+async def test_saved_run_comparison_downloads_missing_evidence_as_unknown(tmp_path, local_tokenizer, case):
+    from giraffe.reporting import write_report
+    from tests.test_web import browser
+
+    current, previous, codes = case()
+    for name, report in (("before", previous), ("after", current)):
+        report.run_id = name
+        write_report(report, tmp_path / name)
+    async with browser(tmp_path) as client:
+        saved = (await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})).json()
+        response = await client.post("/api/runs/after/compare", json={"baseline_id": saved["id"]})
+        assert response.status_code == 200, response.text
+        baseline = (await client.get("/api/runs/after/report.json")).json()["baseline"]
+    target, = baseline["targets"]
+    assert baseline["comparability"] == target["comparability"] == "unknown"
+    assert _codes(target) == codes
+    if case is _issue_load:
+        assert target["load_test"]["points"][1]["comparability"] == "unknown"

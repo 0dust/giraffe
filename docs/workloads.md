@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Running and baselines](running.md)
 
-The public catalog has 16 checks. **Load test** combines the former concurrency,
+**Load test** combines the former concurrency,
 capacity and arrival checks. Workloads share configured run-wide request, duration
 and concurrency ceilings; Load test has its own token profile and request timeout.
 Review the [expanded example](../examples/workloads.yaml) and its effective settings
@@ -156,6 +156,109 @@ observation count.
 The planner's `known_total` is the number of known planned requests: charged
 requests it can count in advance across all targets. It excludes exempt probes,
 the optional performance-evidence reserve and adaptive traffic.
+
+## Knee discovery
+
+Select **Knee discovery** under **Speed & load**, or run with `--checks knee`.
+The check estimates where adding concurrent requests yields little more
+throughput. An endpoint may still answer at higher concurrency with longer
+waits. Use [Load test](#load-test) to check acceptance criteria at chosen levels.
+
+The default maximum is 64 concurrent requests for discovery. An explicit
+Simultaneous limit (`concurrency`) replaces it and applies across the run.
+Overlapping endpoints divide the cap evenly, rounding down. If there are
+more endpoints than slots, they take turns. Total time (`max_duration_seconds`)
+and total requests (`max_requests`) are unset by default. Edits in the settings
+sheet change the shared run limits. Reset clears all three overrides.
+A concurrency cap alone does not limit the total number of requests.
+
+Discovery uses the run's model, streaming and request options, output cap and
+request timeout. Each measurement repeats the same built-in short requests,
+custom fixtures or saved request pack. Case-specific caps and fixture timeouts
+still apply. Discovery cycles through every case equally and measures valid
+completions without grading answers or calling judges. Repeated prompts can
+benefit from caching.
+
+Giraffe starts at one concurrent request and doubles up to the cap while
+looking for a plateau. At each level it compares two windows. The second
+reverses the fixture order so different requests can finish last. Each contains
+whole cycles of the workload and at least the larger of `limits.min_samples`
+and four requests per worker. Workers replace completed requests. Throughput
+is the number of valid completions divided by the combined time from first
+dispatch through last completion in each window, including drain.
+
+A partially filled final batch can lower measured throughput even when the
+server is stable. Giraffe adds the fewest whole workload cycles needed to
+keep that loss within 5% for equal-duration requests on any fixed number of
+identical workers up to the requested concurrency. Higher levels can therefore
+require more requests.
+
+If the two windows disagree, drain leaves too many slots idle or the
+curve gives conflicting answers, Giraffe can revisit a level with longer
+windows. Each window grows to four times its previous size or 20 requests
+per worker, whichever is larger. Growth stops at the larger of 512 requests
+and 60 requests per worker, rounded up to whole workload cycles. An initial
+window already that large does not grow. A run can still require thousands
+of requests. The same request and time limits apply throughout.
+
+Earlier attempts stay visible as superseded. Giraffe uses the latest pair
+for each level. It compares the combined rates of all attempts at that
+level and retains each individual window with a relative standard error
+of at most 2.5% in the same comparison. A difference over 10% after
+allowing for idle slots prevents an estimate, even on the first pair.
+
+A candidate must reach 95% of the highest measured throughput, after a gain
+of at least 25% on a measured doubling. Two higher levels must stay in that
+band and the highest must reach at least 1.5 times the candidate concurrency.
+Giraffe probes gaps near the boundary until it has measured the first qualifying
+integer and its lower neighbour. These two levels must be the final two
+measurements, in either order. Otherwise a speed change during the search
+can look like a gain from adding concurrency. Giraffe rechecks the missing
+level and recomputes the whole curve. At the window size limit, each of
+the two levels can have one more pair of the same size for confirmation.
+This allowance renews only when a previously tested concurrency above the
+proposed knee completes a larger pair of windows. Each such increase can
+require both levels to be confirmed again, adding 2,048 requests if all
+four windows contain 512 requests each. Request and time limits still apply.
+If the curve supports a different knee during confirmation, discovery
+stops as inconclusive. A temporary peak can still affect the first estimate
+and a change between consecutive measurements can still affect the result.
+
+Both window orders must independently support the same estimate as the
+combined curve. At every measured level Giraffe checks whether filling idle
+slots at the observed mean request duration could move a lower level into
+the band or raise the peak enough to exclude the candidate. Only measured
+rates support an estimate. If the boundary remains sensitive to drain or
+variation at the growth limit, discovery is inconclusive.
+
+To decide where to collect more evidence, Giraffe estimates variation in
+client request duration separately for each fixture within each window.
+When multiple levels are within 10% of peak, their relative standard
+errors must be at most 2.5%, half the plateau band. A single observation
+per fixture cannot establish that precision. This sampling rule cannot
+guarantee accuracy under correlated delays or changing service speeds.
+Client and network overhead can shift the measured knee away from a
+server's worker count.
+
+At higher concurrency, adjacent levels can be hard to distinguish. For
+example, with 16 identical service slots, 15 busy slots would reach 93.75%
+of capacity, only 1.25 percentage points below the threshold. A gradual
+batching curve can also leave several nearby levels close to 95%. Discovery
+can spend thousands of requests and still give no estimate. A rate
+disagreement alone cannot distinguish sampling noise from a change in
+service speed.
+
+A pass means the measurements support that estimate. Discovery stays
+inconclusive if the range is too short, throughput stays flat or keeps scaling,
+or the curve drops by more than 5% or crosses the boundary repeatedly.
+Each window must reach the requested concurrency and average at least 80% of
+it. Failed requests, unreliable timing, incomplete windows or a greater than
+10% difference between the final pair of rates prevent an estimate. Stop preserves
+partial measurements. The results and exported `report.json` include
+`metrics.points` in execution order with requested and observed concurrency,
+valid completions per second, p95 latency, error counts and window timings.
+Automatic baseline comparisons leave discovery uncovered because the measured
+concurrency mix can differ between runs.
 
 ## Load test
 
@@ -379,6 +482,77 @@ several answers. The report keeps the expected letter with the question
 and shows the detected letter when response retention permits it. The
 summary may still show that letter if storage limits remove the response body.
 
+### Images in saved questions
+
+A user message in a request pack or custom fixture file can hold a list of `text` and
+`image_url` parts, as in an OpenAI chat request:
+
+```json
+{
+  "fixture_id": "fruit",
+  "scorer": "contains",
+  "expected": "apple",
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Which fruit is this?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+  ]}]
+}
+```
+
+Giraffe sends the list unchanged: the same parts in the same order, with the optional
+text `detail` beside `url`. It scores the text reply as for any other question.
+
+- **Embed the image** as `data:image/<type>;base64,<data>`. Remote (`https://`) and file
+  URLs are refused, because the server would download the image during the measured
+  request and the content behind a URL can change between runs. Giraffe checks that the
+  data is valid base64. It does not open the image, so the server decides which types and
+  sizes it accepts.
+- **Size limit:** a request pack is limited to 1 MiB in total, and base64 adds a third.
+  That leaves about 750 KB for the image files of all cases together. A custom fixture
+  file (`custom_fixtures`) has no such limit.
+- **What is saved:** the type, size and SHA-256 of each image, as
+  `omitted:image/png;bytes=1234;sha256=...`. Except in the cases described here and under
+  **Scale-down limits**, the image data is not written to reports, the run journal or logs,
+  and is not shown in progress, results or by `giraffe validate` and `giraffe preview`. If the server quotes the image data in an error or an answer, or a
+  server or collector reports it as a name or an ID, Giraffe replaces it with
+  `[image data omitted 3f2a91c04b7e]` before saving it or sending it to a judge. The code is
+  the start of the SHA-256 of the replaced characters, so different names and IDs stay
+  different. Answers are scored as received. Each response is checked against every image of
+  the run, and only the matching characters are replaced. If the answer is another image,
+  a header of 20 or more characters that both share is replaced too, so a judge sees the
+  rest of that answer without it. Fragments shorter than 23 characters that do not follow
+  a data URL prefix may not be recognized. Files and commands you ask for that must run again keep the images:
+  `--save-config`, imported datasets, and in the UI the configuration export and
+  **Copy CLI** before a run.
+- **Scale-down limits:** two rare cases of the [scale-down check](#scale-down-continuity)
+  are not handled. Both need a deployment that puts the data of a submitted image in its IDs.
+  - *The removal marker contains such an ID in any field.* The marker is kept as entered, so
+    the image data appears in live progress, the run journal, a report recovered from it, and
+    the control files that stay in the run folder (`.scale-down-event.json` and
+    `.scale-down-status.json`, or `.web.json` for a run from the UI). The report of a run that
+    finishes normally does not contain it. If the marker's replica ID contains image data, it
+    also does not match the collector's cleaned ID, and all three results are inconclusive,
+    even if the removal broke answers. To avoid this, keep such IDs out of every marker field,
+    including the event ID. The replica ID is optional: the collector's evidence identifies
+    the replica.
+  - *The collector reports an ID that is longer than 256 characters after its image data is
+    replaced.* Each replacement text has 33 characters, so one or more short pieces of image
+    data can make the ID too long. The run then ends with exit code 4 and saves no JSON or HTML
+    report. To avoid this, use shorter IDs in the collector's export.
+- **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
+  pack, add `--request-pack FILE`. Custom fixtures are read again from their file, so keep
+  it in place and do not add the flag. Two runs count as the same workload only if their images are
+  identical.
+- **Sizes and tokens:** previews and results show the text characters and the number of
+  images. Giraffe does not estimate image tokens. Load test picks questions by input length.
+  Until the server has reported the token count of an image question in the same run, Load
+  test uses that question only when no question of known size fits the length. After that, it
+  picks the question by its reported size, like any other. The server's token counts decide
+  whether the length was met. To load-test images, use a file with only image questions.
+- **AI judges** see the text, the reference answer and the omitted form, not the image.
+  Write the reference answer or rubric so that it can be judged without the image.
+  Image data in a judge's own reply is removed before its vote is saved.
+
 ### Tool messages in saved questions
 
 A saved question can hold the tools offered to the model (case `tools`), assistant
@@ -419,8 +593,9 @@ Messages captured from an API load with these changes:
 - Anything that can change the prompt is kept and sent: a message `name`, the
   `developer` role, and empty tool-call `arguments`.
 - Content written as one text part (`[{"type": "text", "text": "..."}]`) becomes that
-  text. Several parts are refused, because servers join them differently. Combine them
-  into one text. Images and other parts are refused.
+  text. Several text parts are refused, because servers join them differently. Combine
+  them into one text. A list with [images](#images-in-saved-questions) is sent as it is.
+  Other parts, such as audio, are refused.
 
 Tool-check fixtures accept only plain system, user and assistant text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
@@ -530,8 +705,13 @@ An explicit global or per-check `stream_gap_ms: null` disables the generation
 stream-gap sanity default. The first-output sanity bound applies only to the
 `first_output` check; other checks keep their configured timing limits.
 
-First-output and generation checks use ordinary serial requests; loaded timing
+First-output and generation checks use ordinary serial requests. Loaded timing
 belongs to the corresponding load check. Serving excludes sustained recovery traffic.
+HTTP 429 and 503 responses make Knee discovery inconclusive. They stay out of
+ordinary response checks only when the client observed another request in flight
+to the same target during the rejected request. A request that ran alone still
+counts toward ordinary checks, even at a higher requested concurrency.
+Rate-limit pauses and the shared error stop for HTTP 503 still apply.
 Other stress traffic exempts timeouts and intentional cancellations, but non-timeout
 HTTP and protocol failures still enter serving checks and `stop_after_errors`. HTTP 429 responses
 are tracked separately. Giraffe pauses ordinary dispatch to that target for `Retry-After` (one second
@@ -680,10 +860,11 @@ usage. Tokens received in one client network read form one arrival.
   tokens - tokens in the first arrival)`. With logprob counts it equals the
   TPOT estimate, except when the leading or trailing answer read is
   whitespace-only.
-- **ITL** is the gap in milliseconds between consecutive arrivals, one sample
-  per arrival. Tokens that arrive together are one arrival, never a 0 ms gap;
-  when arrivals hold several tokens, the ITL details give the average tokens
-  per arrival.
+- **ITL** is the gap in milliseconds between consecutive arrivals. Three
+  arrivals give two gaps. Tokens received together form one arrival and add
+  no extra gaps. When tokens arrive together, the details show how many
+  arrivals held multiple tokens and the mean tokens per arrival. Both figures
+  cover only replies that qualify for ITL, excluding single-arrival replies.
 - **Answer read gaps** skip whitespace-only reads, while ITL counts a
   whitespace-only read that carries proven tokens as an arrival: reads `A`, a
   space and `B` at 100, 200 and 400 ms give one 300 ms read gap and ITL gaps of
@@ -691,8 +872,19 @@ usage. Tokens received in one client network read form one arrival.
 
 `vllm bench serve` records one gap per streamed chunk, and SGLang
 `bench_serving` divides a chunk's gap by its new tokens when speculative
-decoding is on. Giraffe records one gap per network read, so its ITL can differ
-from both. With speculative decoding, vLLM can accept the stop token in the
+decoding is on. Giraffe times the gap between answer reads, so its ITL can
+differ from both.
+
+When comparing ITL with server histograms, match the requests and time
+window and check what each sample represents. [vLLM](https://docs.vllm.ai/en/latest/design/metrics/)
+measures gaps between engine outputs separately from per-request TPOT.
+[SGLang](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/observability/metrics_collector.py)
+divides an interval by the number of new tokens and counts that value once
+per token. Several outputs can share a client read, even on a direct
+connection. A difference in p95 alone cannot tell you how much delay the
+network added or where tokens were grouped.
+
+With speculative decoding, vLLM can accept the stop token in the
 answer's last step: its logprob is listed but its text is not streamed. When
 that event finishes with `stop`, Giraffe leaves out that last entry and handles
 usage as for an unstreamed stop token (below).
@@ -754,6 +946,38 @@ stream-pause measurements remain independent of token counts. End-to-end output
 rate uses total output usage divided by total request time and remains separate.
 Older request records without boundary counts cannot establish the corrected
 generation pace, while their saved timing and total usage remain readable.
+
+## Gateway and model server time
+
+Giraffe streams replies by default. A stream's headers arrive before the
+answer finishes, so they cannot establish how much time each service spent
+on the full reply. For a separate diagnostic, run with
+`--checks serving --no-stream` (or `checks: [serving]` and `stream: false` in YAML). This
+measures new requests and cannot explain the wait on an earlier stream.
+
+Open **Timing & transport details** in the run or standalone HTML report.
+Giraffe shows two measurements when the same non-streaming response supplies
+both [LiteLLM headers](https://github.com/BerriAI/litellm-docs/blob/main/docs/proxy/response_headers.md).
+
+- **Gateway overhead** comes from `x-litellm-overhead-duration-ms`.
+- **Model server processing** comes from `llm_provider-openai-processing-ms`,
+  the forwarded [provider API processing time](https://developers.openai.com/api/reference/overview#debugging-requests).
+  It can include work beyond inference.
+
+OpenAI-compatible endpoints such as vLLM, SGLang, Ollama and llama.cpp may
+omit `openai-processing-ms`. If the provider omits it or the gateway does
+not forward it, the pair is unavailable. Subtracting overhead from
+`x-litellm-response-duration-ms` still includes
+[network time](https://docs.litellm.ai/docs/proxy/lens/traces).
+For example, a 120 ms client wait with 5 ms of overhead and 90 ms of
+reported provider processing leaves 25 ms unattributed.
+
+The optional `requests[].service_timing` object records `gateway_overhead_ms`
+and `provider_processing_ms` with their source and scope. The pair is omitted
+for streams, setup probes, unsuccessful responses,
+missing or inconsistent measurements, and reported cache hits, retries or
+fallbacks. Giraffe relies on the gateway to report these events. These
+measurements leave the client timings and verdicts unchanged.
 
 ## Server prefill time on ordinary requests
 
@@ -1020,9 +1244,16 @@ that. The report therefore says "at least" for the engine hit and the tokens in
 both. The retrieved, L1 and L2 counts stay exact. vLLM's own split by source can
 still differ by less than one chunk per request.
 
-Newer LMCache versions include a partial last chunk in the L1 count. If both
-tiers had hits, a retrieval that starts later cannot then be split by tier.
-Giraffe leaves the source unavailable.
+Newer LMCache versions include a partial last chunk in the L1 count. For a
+retrieval that starts later, use [`--chunk-geometry`](lmcache-capture.md)
+to separate the tail from the full L1 chunks. For example, a hit of 1,500
+tokens with five full 256-token chunks has a 220-token L1 tail. If all five
+chunks were in L2 and the transfer skipped two of them, it retrieved 768
+tokens from L2 and 220 from L1.
+
+When a windowed model leaves the entire tail behind on a full-prompt hit,
+the API count and retrieval must agree with the last full-chunk boundary.
+Without enough evidence Giraffe keeps the split unavailable.
 
 Sometimes the API reports more cached tokens than the engine hit and there is no
 retrieval. For example, vLLM can pass a hint of 832 for a request with 992

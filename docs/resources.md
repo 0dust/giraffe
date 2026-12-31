@@ -14,7 +14,7 @@ Set any limit to `0` to disable it. `giraffe web`, `giraffe run`, and `giraffe r
 
 The per-run limit measures the compact, deduplicated JSON, including its storage notice and input table, after response retention. Export first removes response bodies from requests without failure evidence, then from the remaining requests in recorded order. Failure evidence includes incorrect answers, failed or invalid completions, evaluation errors, and requests referenced by failing, blocked, or inconclusive checks. Response text, reasoning text, tool response content, token text, and judge rationale follow the existing response retention rules. Request metadata, counts, scores, timings, check statuses, and the overall verdict remain. If metadata alone exceeds the JSON limit, it is saved in full and `manifest.storage.limit_exceeded` is true. The JSON and HTML report display explicit body omissions. Explicitly exported or legacy HTML, metadata files, markers, and temporary files also occupy disk space and count toward saved-run totals; the JSON limit is therefore a soft per-run export limit, not a hard directory quota.
 
-`--retention all`, `failures`, and `none` control whether response text is kept: all responses, only failure evidence, or no responses. Failure evidence includes requests cited by inconclusive checks. Request metadata (timings, status, scores) is always saved. Retention does not cap disk usage; storage limits do.
+`--retention all`, `failures`, and `none` control whether response text is kept: all responses, only failure evidence, or no responses. Failure evidence includes requests cited by inconclusive checks. Request metadata (timings, status, scores) is always saved. [Token comparisons](running.md#compare-exact-tokens) follow the same setting: the list of tokens is kept with the response text, while its length and SHA-256 hash are always saved. Retention does not cap disk usage; storage limits do.
 
 To export replies from a replay, see
 [Replay saved prompts against vLLM](workloads.md#replay-saved-prompts-against-vllm).
@@ -139,14 +139,18 @@ saved baseline sources and directories containing unrelated files remain protect
 
 All newly serialized report, baseline, summary and web-state JSON is compact.
 Fields retain their default values. Native saved reports use
-`schema_version: "8"`, `report_format: 2` and an `inputs` table mapping SHA-256
+`schema_version: "9"`, `report_format: 2` and an `inputs` table mapping SHA-256
 references to exact message arrays. Nonempty `evaluation.messages` moves to that
 table; each request has `input_ref` instead. Empty messages stay empty. Table
 entries follow retention, so this cannot restore tool-conversation inputs stripped
 by `none` or `failures`. Readers verify each table entry's SHA-256 before
 rehydrating and reject mismatches rather than substituting altered input evidence.
 
-Schema 8 persists `conditions` and the default target/window `performance`
+Schema 9 preserves `missing_reasons` on requests even when response text is
+omitted. Recovered reports list run observations the journal does not retain
+in `observations.missing_reasons`.
+
+Reports persist `conditions` and the default target/window `performance`
 selection. The raw `request_series` is omitted from this snapshot because the
 requests already retain its measurements. Loading and downloads use the stored
 default metrics; explicit target/window selections are recomputed with the current
@@ -154,13 +158,13 @@ measurement code. Missing derived blocks are recomputed and marked with
 `observations.derived_recomputed: true`. Persisted evidence tolerates
 unknown fields, while user configuration validation remains strict.
 
-Native schema-8 reports require a reader that supports the current schema and
+Native schema-9 reports require a reader that supports the current schema and
 report-format-2 input table. Older pinned checkouts may not understand this
 representation. Inspect `schema_version`/`report_format` rather than relying on the
 package version alone. Reports saved with an older schema are not migrated: loading
 one reports "This run was saved by an older Giraffe (report schema N); rerun it."
 For portable exchange,
-`giraffe baseline save RUN_DIR file.json` streams expanded schema-8 JSON with input
+`giraffe baseline save RUN_DIR file.json` streams expanded schema-9 JSON with input
 messages in each request and no table/reference fields. Portable exports retain
 the stored derived snapshots and omit duplicate request series. CLI baseline
 exports retain their previous `0644` mode and have an independent inode; they

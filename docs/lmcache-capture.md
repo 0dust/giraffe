@@ -27,6 +27,19 @@ If two workers each retrieve their shard of a 1,024-token prefix, the request
 reused **1,024 tokens**. The script writes that as one retrieval, because
 summing both events would double the count.
 
+To investigate partial chunks, add `--chunk-geometry` before `server`.
+
+```sh
+python capture_lmcache.py --workers 1 --chunk-geometry --output events.jsonl server
+```
+
+This records the effective chunk size for each request and the count of
+complete chunks from the lookup result. The only metadata saved from
+`mp.lookup` is `chunk_size`. Token IDs and chunk hashes stay out of the file.
+Subscribing to this event makes LMCache unpack the prompt's token IDs on
+every lookup, which can increase latency on long prompts. The option is off
+by default. Keep it off for latency comparisons unless you need this evidence.
+
 Start vLLM as usual. Then run Giraffe with `--lmcache-events` and the path to the
 same file. See [Inspecting LMCache restores](workloads.md#inspecting-lmcache-restores)
 for how to read the results.

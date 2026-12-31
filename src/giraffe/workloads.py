@@ -586,6 +586,7 @@ async def tools(run, target, client):
 
 async def execute(run, target, client, fixtures, *, defer_attribution=False, defer_policy=False, defer_access=False):
     from giraffe.load_test import execute as load_test
+    from giraffe.knee import execute as knee
     from giraffe.multi_user import execute as multi_user
     from giraffe.gateway_access import execute as gateway_access
     from giraffe.gateway_policy import execute as gateway_policy
@@ -601,6 +602,7 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
         ("prefix", prefixes),
         ("prefill", prefill),
         ("load_test", load_test),
+        ("knee", knee),
         ("multi_user", multi_user),
         ("sessions", sessions),
         ("consistency", partial(consistency, fixtures=fixtures)),
@@ -610,11 +612,11 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
         ("gateway_attribution", gateway_attribution),
     )
     for field, callback in callbacks:
-        selected = WORKLOAD_CHECKS[field].intersection(run.config.checks)
+        selected = WORKLOAD_CHECKS.get(field, {field}).intersection(run.config.checks)
         if field not in deferred and selected and (
-                getattr(run.config, field) or field in {"gateway_access", "gateway_attribution"}):
+                field in {"gateway_access", "gateway_attribution", "knee"} or getattr(run.config, field)):
             run.emit("scenario_started", target.name, field)
-            if field not in {"load_test", "multi_user", "gateway_access", "gateway_attribution",
+            if field not in {"load_test", "knee", "multi_user", "gateway_access", "gateway_attribution",
                              "gateway_policy"} and not run.allowed(target.name):
                 run.unfinished[target.name].update(selected)
                 continue
@@ -707,6 +709,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
     from .gateway_policy import result as policy_result
     from .interaction_evaluation import evaluate_workload
     from .multi_user import result as user_result
+    from .knee import result as knee_result
     from .overlap import scheduling_delay_windows
     from .prefill import result as prefill_result
     from .timing import configured_metrics, run_quality
@@ -716,6 +719,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         "gateway_policy": policy_result,
         "gateway_attribution": attribution_result,
         "multi_user": user_result,
+        "knee": knee_result,
         "prefill": prefill_result,
     }
     result = []

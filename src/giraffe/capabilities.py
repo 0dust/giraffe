@@ -14,7 +14,7 @@ from giraffe.fixtures import SUITE_VERSION, builtin_fixtures
 from giraffe.models import (
     CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, DEFAULT_CHECKS, CheckOptions, CleanupCriteria, Limits,
     RunConfig, RunReport, Prefix, Prefill, Sessions, MultiUser, Consistency, LoadTestSettings, JudgingConfig, JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
-    DEFAULT_CONSISTENCY_OUTPUT_TOKENS, SHAPES, DATASET_SCORERS, RequestPack, session_workload_presets,
+    DEFAULT_CONSISTENCY_OUTPUT_TOKENS, DEFAULT_KNEE_CAP, SHAPES, DATASET_SCORERS, RequestPack, session_workload_presets,
 )
 from giraffe.caps import (MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                           MAX_TOOL_CONFIG_BYTES, MAX_LIVE_REQUESTS, MAX_SESSION_TURN_CHARS)
@@ -76,6 +76,8 @@ CHECK_DETAILS["gateway_policy"] = "Opt-in LiteLLM key RPM and dynamic RPM reserv
 CHECK_DETAILS["multi_user"] = "Keeps each simulated user across repeated requests and population levels. Users pause without holding request slots. All users share the run budgets; per-user results use an explicit common measurement window, with warmup and late completions shown separately."
 
 CHECK_DESCRIPTIONS["load"] = "Workloads, request rates and bursts in one place."
+CHECK_DESCRIPTIONS["knee"] = "Automatically find where more concurrent requests stop improving throughput."
+CHECK_DETAILS["knee"] = "Starts with one request at a time and uses measured throughput to choose the next concurrency. Reports latency and errors alongside the curve. A result requires evidence of a plateau within the tested range."
 CHECK_DETAILS["load"] = "Runs isolated combinations, seeded random mixed traffic and token stress under maintained concurrency, constant or Poisson arrivals and burst overlays. Controlled stream interference uses separate full baseline/probe windows. Each window sends for its full duration, then finishes within its allowance and cancels unfinished work. Per-response criteria, delivery evidence and minimum valid responses qualify each shape separately; percentiles are measurements only. Arrival timing includes dispatch delay. Local drops are not endpoint failures. Highest accepted values are highest tested, with burst overlays reported separately."
 
 
@@ -203,7 +205,8 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
              "optional": key not in DEFAULT_CHECKS,
              "option_fields": sorted(CHECK_OPTION_FIELDS.get(key, set())),
              "limit_fields": sorted(CHECK_LIMIT_FIELDS.get(key, set())),
-             "defaults": inherited.effective_check(key),
+             "defaults": ({"concurrency": DEFAULT_KNEE_CAP, "max_requests": None, "max_duration_seconds": None}
+                          if key == "knee" else inherited.effective_check(key)),
              **({"inheritance": {"max_output_tokens": {"suite_field": "max_output_tokens",
                                                      "maximum_default": DEFAULT_CONSISTENCY_OUTPUT_TOKENS}}}
                 if key == "consistency" else {}),

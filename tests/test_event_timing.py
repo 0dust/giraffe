@@ -128,6 +128,28 @@ async def test_missing_single_or_unproven_tokens_do_not_produce_direct_timing(mo
     assert record.tpot_estimate_ms is None
 
 
+@pytest.mark.parametrize("text", ["", "Checking"])
+def test_tool_output_does_not_call_for_a_timing_upgrade(monkeypatch, text):
+    from giraffe.reporting import _without_response
+    from tests.test_performance import report, summary
+
+    record = streamed(monkeypatch, [
+        (.1, sse({"content": text, "tool_calls": [{"index": 0, "id": "call", "type": "function",
+            "function": {"name": "test", "arguments": "{}"}}]})),
+        (.5, sse(finish="tool_calls", usage={"completion_tokens": 4})),
+        (.6, b"data: [DONE]\n\n")], scorer="tool")
+    assert record.valid and not record.tool_call_reply and record.answer_reads == int(bool(text))
+    for reply in (record, _without_response(record)):
+        assert reply.generation_pace_reason[0] == "tool_call"
+        rows = summary(report([reply], config={"targets": [{"name": "fake"}]}))["metrics"]
+        for key in ("tpot", "tpot_estimate", "generation_pace"):
+            assert rows[key]["cause"] == "not_applicable"
+            assert "Tool-call replies" in rows[key]["reason"] and rows[key]["action"] is None
+        if not text:
+            for key in ("answer_streaming", "answer_read_gap", "longest_stream_pause"):
+                assert rows[key]["cause"] == "not_applicable" and rows[key]["action"] is None
+
+
 async def test_tool_name_is_not_first_token_but_tool_arguments_are(monkeypatch):
     record, _ = await execute(monkeypatch, [
         (.1, sse({"tool_calls": [{"index": 0, "id": "call", "type": "function",
@@ -366,7 +388,34 @@ async def test_read_evidence_cap_marks_read_distribution_unavailable(monkeypatch
         (.2, sse({"content": "B"})), (.3, sse({"content": "C"})),
         (.4, sse(finish="stop", usage={"completion_tokens": 3})), (.5, b"data: [DONE]\n\n")])
     assert record.read_timestamps_truncated and len(record.answer_read_timestamps_ms) == 2
+    assert record.generation_pace_reason[0] == "truncated"
     assert record.read_gaps_ms is None and record.tpot_direct_ms is None
+
+
+def test_capped_reply_preserves_distinct_interval_and_tail_reasons_after_retention(monkeypatch):
+    from giraffe.reporting import _without_response
+    from tests.test_performance import report, summary
+
+    monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 2)
+    replies = []
+    for chunks, reasoning in [(("A", "B", "C"), 0), (("<think>A", "B</think>", "C"), 2)]:
+        usage = {"completion_tokens": 3, "completion_tokens_details": {"reasoning_tokens": reasoning}}
+        reply = streamed(monkeypatch, [
+            *[(i / 10, sse({"content": chunk})) for i, chunk in enumerate(chunks, 1)],
+            (.4, sse(finish="stop", usage=usage)), (.5, b"data: [DONE]\n\n")])
+        assert reply.valid and reply.last_output_ms is None
+        assert reply.missing_reasons["last_output_ms"] == "read_timestamps_capped"
+        assert reply.missing_reasons["generation_pace"] == ("short_answer" if reasoning else "read_timestamps_capped")
+        replies.append(RequestRecord.model_validate_json(_without_response(reply).model_dump_json()))
+
+    rows = summary(report(replies, config={"targets": [{"name": "fake"}]}))["metrics"]
+    assert rows["completion_tail"]["reason"].count("2/2") == 1
+    assert "cap" in rows["completion_tail"]["reason"]
+    for key in ("generation_pace", "tpot_direct", "itl"):
+        assert rows[key]["reason"].count("1/2") == 2
+        assert "cap" in rows[key]["reason"] and "token" in rows[key]["reason"]
+    assert rows["answer_tokens"]["value"] == 4
+    assert rows["first_useful_output"]["value"] == 100
 
 
 async def test_saved_record_roundtrip_keeps_token_arrival_evidence(monkeypatch):

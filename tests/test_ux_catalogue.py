@@ -56,7 +56,7 @@ def test_all_checks_have_local_settings_and_one_question_source():
     browser_logic(r"""
 const original=JSON.stringify(config),markup=renderCheckSelection(config);
 assert.equal((markup.match(/data-test-card="/g)||[]).length,bootstrap.checks.length);
-assert.equal((markup.match(/data-test-card="/g)||[]).length,21);
+assert.equal((markup.match(/data-test-card="/g)||[]).length,22);
 for(const check of bootstrap.checks){
   assert.equal((markup.match(new RegExp('data-test-card="'+check.id+'"','g'))||[]).length,1);
   const row=renderTestCard(check,config);
@@ -294,7 +294,7 @@ for(const check of bootstrap.checks){
   nodes['[data-test-card="'+check.id+'"]']=card;cards.push(card);
 }
 syncTestControls();assert.equal(cards.filter(x=>!x.hidden).length,bootstrap.checks.length);
-assert.equal(cards.filter(x=>!x.hidden).length,21);
+assert.equal(cards.filter(x=>!x.hidden).length,22);
 state.catalogueFilter='all';syncTestControls();assert.equal(cards.filter(x=>!x.hidden).length,bootstrap.checks.length);
 state.catalogueCategory='server';syncTestControls();assert.equal(cards.filter(x=>!x.hidden).map(x=>x.id).sort().join(','),'cancellation,gateway_access,gateway_attribution,gateway_policy,gpu,prefix');
 state.catalogueCategory='all';state.catalogueFilter='selected';syncTestControls();assert.equal(cards.filter(x=>!x.hidden).length,2);
@@ -303,7 +303,7 @@ state.catalogueCategory='server';state.catalogueSearch='gpu';syncTestControls();
 state.catalogueCategory='all';
 state.catalogueFilter='all';state.catalogueSearch='concurrent conversations';syncTestControls();assert.equal(cards.filter(x=>!x.hidden)[0].id,'sessions');
 revealCatalogueCheck('prefix');assert.equal(state.openTest,'prefix');assert.equal(cards.filter(x=>!x.hidden).length,bootstrap.checks.length);
-assert.equal(cards.filter(x=>!x.hidden).length,21);
+assert.equal(cards.filter(x=>!x.hidden).length,22);
 assert.equal(JSON.stringify(config),original);
 """)
 
@@ -538,3 +538,37 @@ assert.equal(Object.hasOwn(saved.test_options.correctness || {},'concurrency'),f
 const explicit={...config,default_concurrency:4};
 assert.equal(configureTests(explicit,values,bootstrap.checks).default_concurrency,4);
 """, RunConfig(targets=[{'name': 'local', 'url': 'http://local', 'model': 'm'}], checks=['correctness']))
+
+
+@pytest.mark.realtime(reason="Executes the setup catalogue and launch review in a Node subprocess.")
+def test_knee_card_and_launch_show_effective_cap_and_inherit_questions_without_grading():
+    browser_logic(r"""
+const check=bootstrap.checks.find(check=>check.id==='knee');
+assert(checkGroups.find(group=>group.id==='speed').checks.includes('knee'));
+const draft={...config,checks:['knee'],request_source:'request_pack',
+  request_pack:{cases:[{fixture_id:'example',scorer:'judge'}]}};
+const card=renderTestCard(check,draft);
+assert.match(card,/Automatically find where more concurrent requests stop improving throughput\./);
+assert.match(card,/data-load-card-summary>Default maximum: 64 concurrent requests/);
+assert.equal((card.match(/type="number"/g)||[]).length,3);
+assert.doesNotMatch(card,/name="(model|url|knee_.+_tokens)"|stages/i);
+assert.match(card,/Answers are not graded/);
+for(const request_pack of [draft.request_pack,null]){
+  const markup=renderCheckSelection({...draft,request_pack});
+  assert.equal((markup.match(/id="setup-dataset"/g)||[]).length,1);
+  assert.match(markup,/name="request_source" value="builtin"/);
+}
+for(const seconds of [.01,90.75,3601.234]){
+  const timed={...draft,max_duration_seconds:seconds};
+  assert(sharedLimitsSummary(timed).includes(seconds+' s'));
+  assert(renderPlanBounds(timed).includes(seconds+' s'));
+}
+
+assert.doesNotMatch(renderReviewScope({config:draft}),/Configure the AI evaluator/);
+assert.match(renderReviewScope({config:{...draft,checks:['knee','load']}}),/Configure the AI evaluator/);
+assert.match(renderPlanBounds(draft),/Default maximum: 64 concurrent requests/);
+const plan={request_count_label:'Unknown',rows:[{id:'knee',requests_per_target:null}]};
+assert.match(setupPlanCount(plan),/measured throughput/);
+draft.overlap_models=true;draft.targets=[...draft.targets,...draft.targets];draft.concurrency=15;
+assert.match(renderCheckPlan(draft,plan),/Custom maximum: 15 concurrent requests · 7 per endpoint/);
+""")

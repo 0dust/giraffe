@@ -25,6 +25,7 @@ from .launch_settings import (
     safe_speculation,
 )
 
+from .message_content import without_pack_images
 from .caps import (
     MAX_DEPLOYMENT_BODY_BYTES, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLACEMENT_BODY_BYTES, MAX_LAUNCH_ARGUMENTS,
     MAX_REPORT_SANITIZE_DEPTH, MAX_SANITIZE_DEPTH, MAX_SANITIZE_ITEMS,
@@ -1292,7 +1293,7 @@ def fixture_hash(value):
 
 def safe_config(config):
     """Persist secret reference names, never their values or arbitrary launch inputs."""
-    result = dict(config)
+    result = dict(without_pack_images(config))
     options = config.get("request_options", {})
     if config.get("request_source") == "request_pack":
         from .models import validate_pack_options

@@ -121,7 +121,7 @@ def test_correctness_cli_requires_a_target_for_multi_target_reports(saved_correc
 @pytest.mark.parametrize(("limit_flag", "limit"), [("--min-correctness", "0"), ("--first-output-ms", "500")])
 def test_recheck_cli_rejects_malformed_report(limit_flag, limit, tmp_path, capsys):
     path = tmp_path / "malformed.json"
-    path.write_text(json.dumps({"schema_version": "8", "observations": None}))
+    path.write_text(json.dumps({"schema_version": "9", "observations": None}))
 
     assert main(["recheck", str(path), limit_flag, limit, "--json"]) == states.EXIT_CODE_USAGE
     result = json.loads(capsys.readouterr().out)

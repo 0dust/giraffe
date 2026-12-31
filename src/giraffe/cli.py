@@ -48,6 +48,7 @@ if _required_modules_available():
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
     from giraffe.models import ConfigDraft, RunConfig, RunReport, known_request_counts
+    from giraffe.message_content import without_pack_images
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
@@ -670,6 +671,33 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 print(Terminal(sys.stdout).render(reply_score_lines(result)))
             return exit_code
+        if args.command == "compare-models":
+            from giraffe.measurement_text import paired_model_lines, paired_plan_lines
+            from giraffe.paired_models import MAX_ROUNDS, compare_models, comparison_config, comparison_plan
+
+            if not 1 <= args.rounds <= MAX_ROUNDS:
+                raise UsageError(f"--rounds must be from 1 to {MAX_ROUNDS} (got {args.rounds}).")
+            validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
+            config = comparison_config(validation_input)
+            if args.preview:
+                plan = comparison_plan(config, args.rounds)
+                if json_output:
+                    emit("preview", 0, request_plan=plan)
+                else:
+                    _print_wrapped(paired_plan_lines(plan))
+                return 0
+            result = asyncio.run(compare_models(
+                config, args.rounds, on_round=lambda number: _say(f"Round {number} of {args.rounds} finished."),
+                on_server_message=_target_server_said))
+            exit_code = (states.EXIT_CODE_CANCELLED if result["interrupted"]
+                         else 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"])
+            if json_output:
+                emit("interrupted" if result["interrupted"] else result["status"], exit_code, report=result)
+            else:
+                _print_wrapped(paired_model_lines(result))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
@@ -716,7 +744,7 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError(plan["errors"][0]["msg"])
             warnings = plan["warnings"]
             if json_output:
-                emit("success", 0, config=config.model_dump(mode="json"), warnings=warnings)
+                emit("success", 0, config=without_pack_images(config.model_dump(mode="json")), warnings=warnings)
             else:
                 print("Configuration is valid. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -727,7 +755,7 @@ def _main(argv: list[str] | None = None) -> int:
                 for warning in warnings:
                     print(f"Warning: {warning}")
                 if args.show_config:
-                    print(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False))
+                    print(json.dumps(without_pack_images(config.model_dump(mode="json")), indent=2, allow_nan=False))
             return 0
         if args.command == "preview":
             from giraffe.request_pack import pack_preview
@@ -749,15 +777,20 @@ def _main(argv: list[str] | None = None) -> int:
             plan["resource_warnings"] = guard["warnings"]
             plan["warnings"].extend(item["msg"] for item in guard["warnings"])
             if args.output_format == "json":
-                print(json.dumps({"config": config.model_dump(mode="json"),
+                print(json.dumps({"config": without_pack_images(config.model_dump(mode="json")),
                                   "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
             else:
                 print("Configuration preview. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
                 print("Checks: " + ", ".join(config.checks))
+                if "knee" in config.checks:
+                    row = next(row for row in plan["rows"] if row["id"] == "knee")
+                    print(f"{row['title']} · {row['summary']} Request count and duration are adaptive.")
+                    duration = config.max_duration_seconds
+                    print("Maximum duration: " + (f"{duration:g} s" if duration is not None else "Not set"))
                 if counts := plan.get("known_target_counts"):
                     print("Known requests by target: " + ", ".join(f"{name}: {count:,}" for name, count in counts.items()))
-                else:
+                elif plan["known_per_target"] or "knee" not in config.checks:
                     print(f"Known requests per target: {plan['known_per_target']:,}")
                 print(f"Maximum requests: {format(config.max_requests, ',') if config.max_requests is not None else 'Not set'}")
                 for warning in plan["warnings"]:
@@ -986,11 +1019,16 @@ def _main(argv: list[str] | None = None) -> int:
             host_memory = {target.get("target"): target.get("host_memory") for target in targets}
             prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
                              and (rates := comparison_target_for_display(target).get("prefill_rates"))}
+            token_comparisons = {target["target"]: target["token_comparison"] for target in targets
+                                 if "token_comparison" in target}
             if json_output:
                 details = {"prefill_rates": prefill_rates} if prefill_rates else {}
+                if token_comparisons:
+                    details["token_comparison"] = token_comparisons
                 emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory, **details)
             else:
-                from giraffe.summary_text import host_memory_comparison_lines, prefill_comparison_lines
+                from giraffe.summary_text import (host_memory_comparison_lines, prefill_comparison_lines,
+                                                  token_comparison_lines)
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 for sentence in summary.get("load_levels", []):
@@ -1000,6 +1038,9 @@ def _main(argv: list[str] | None = None) -> int:
                     print(improvement)
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
+                        print(f"{'  ' * indent}{line}")
+                for name, comparison in token_comparisons.items():
+                    for indent, line in token_comparison_lines(comparison, name if len(targets) > 1 else None):
                         print(f"{'  ' * indent}{line}")
                 for name, comparison in host_memory.items():
                     lines = host_memory_comparison_lines(comparison)
@@ -1039,19 +1080,12 @@ def _main(argv: list[str] | None = None) -> int:
                     raise UsageError(f"--pair order must be AB or BA (got {order!r}); give the A report before the B report.")
             from giraffe.experiments import compare_pairs
             from giraffe.measurement_text import experiment_lines
-            from giraffe.terminal_summary import Terminal, wrap
 
             result = compare_pairs(pairs, target=args.target, point_id=args.point)
             if json_output:
                 emit("success", 0, **result)
             else:
-                term = Terminal(sys.stdout)
-                lines = []
-                for line in experiment_lines(result):
-                    content = line.lstrip(" ")
-                    indent = line[:len(line) - len(content)]
-                    lines.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
-                print(term.render(lines))
+                _print_wrapped(experiment_lines(result))
             return 0
         if args.command == "baseline":
             source = report_file(args.report)
@@ -1604,9 +1638,26 @@ def _server_said(message: str | None) -> None:
         _console().note([f"Server said: {message}"])
 
 
+def _target_server_said(target: str, message: str) -> None:
+    _console().note([f"{target}: Server said: {message}"])
+
+
 def _say(message: str) -> None:
     """A notice or error on the error stream, with text from servers and models neutralised."""
     _console().write(message.split("\n"))
+
+
+def _print_wrapped(lines: list[str]) -> None:
+    """Print a result at the terminal's width, keeping each line's indent."""
+    from giraffe.terminal_summary import Terminal, wrap
+
+    term = Terminal(sys.stdout)
+    wrapped = []
+    for line in lines:
+        content = line.lstrip(" ")
+        indent = line[:len(line) - len(content)]
+        wrapped.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
+    print(term.render(wrapped))
 
 
 def _progress_print(message):

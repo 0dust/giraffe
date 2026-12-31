@@ -125,6 +125,31 @@ assert.equal(state.requestPreview,null);
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.realtime(reason="executes the browser form module in a Node subprocess")
+def test_knee_editor_shows_and_clears_shared_limit_errors():
+    from tests.test_ux_catalogue import browser_logic
+
+    browser_logic(r"""
+for(const name of ['concurrency','max_duration_seconds','max_requests']){
+  const id='field-knee_'+name,attrs={};
+  nodes['#'+id]={dataset:{},setAttribute:(k,v)=>attrs[k]=v,removeAttribute:k=>delete attrs[k]};
+  const message=nodes['#'+id+'-error']={};
+  const plan={errors:[{fields:[name],msg:'Invalid limit'}]};
+  state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config,plan};
+  syncInlineErrors();
+  assert.equal(message.hidden,false);
+  assert.equal(message.textContent,'Invalid limit');
+  assert.equal(attrs['aria-invalid'],'true');
+  assert.equal(attrs['aria-describedby'],id+'-error');
+  plan.errors=[];
+  syncInlineErrors();
+  assert.equal(message.hidden,true);
+  assert.equal(attrs['aria-invalid'],undefined);
+  assert.equal(attrs['aria-describedby'],undefined);
+}
+""")
+
+
 def test_setup_presets_render_one_control_per_value_and_keep_real_form_state():
     node = shutil.which("node")
     if not node:
@@ -196,7 +221,7 @@ for(const preset of ['answers','concurrent','arrival','custom']){{
     assert.equal(controls.filter(input=>input.name===name).length,1,preset+': duplicate '+name);
   }}
   assert.deepEqual(controls.filter(input=>input.name==='check').map(input=>input.value).sort(),state.bootstrap.checks.map(check=>check.id).sort());
-  assert.equal(controls.filter(input=>input.name==='check').length,21);
+  assert.equal(controls.filter(input=>input.name==='check').length,22);
   for(const name of ['max_requests','max_duration_seconds'])assert(controls.some(input=>input.name===name));
   if(preset==='concurrent'){{
     assert.equal((markup.match(/id="setup-dataset"/g)||[]).length,1);
@@ -229,6 +254,44 @@ assert.equal(state.config.targets[0].model,'latest-model');
 assert.equal(state.config.checks.join(','),bootstrap.defaults.checks.join(','));
 assert.equal(JSON.stringify(state.config.request_pack),savedPack);
 assert.equal(state.config.max_requests,config.max_requests);
+// Knee overrides only untouched fresh-browser conveniences. The run controls
+// remain the authority for serialization, even when the sheet is closed.
+const defaults={{concurrency:128,max_requests:50000,max_duration_seconds:7200}};
+Object.assign(state.bootstrap.config,defaults);Object.assign(state.config,defaults);
+state.bootstrap.browser_default_run_limits=true;
+state.browserLimits=kneeLimits;renderNew();
+const knee=()=>controls.find(input=>input.name==='check'&&input.value==='knee');
+const limits=()=>{{const draft=readForm(true).config;return kneeLimits.map(name=>draft[name]).join(',');}};
+const resetKnee=()=>listeners.click({{target:{{closest:q=>q==='[data-action]'?{{dataset:{{action:'reset-knee'}}}}:null}}}});
+await resetKnee();
+assert.equal(limits(),'128,7200,50000');
+knee().checked=true;captureFormDraft();renderNew();
+assert.equal(limits(),',,');
+assert.equal(form.elements.knee_concurrency.value,'64');
+for(const key of ['max_duration_seconds','max_requests'])assert.equal(form.elements['knee_'+key].value,'');
+knee().checked=false;captureFormDraft();renderNew();
+assert.equal(limits(),'128,7200,50000');
+markLimitEdited('max_requests');
+knee().checked=true;captureFormDraft();renderNew();
+assert.equal(limits(),',,50000');
+form.elements.max_duration_unit.value='min';
+for(const [name,value] of Object.entries({{concurrency:'64',max_duration_seconds:'90',max_requests:'250'}}))setKneeLimit(form,name,value);
+assert.equal(limits(),'64,90,250');
+assert.match(renderReviewScope(readForm(true)),/Custom maximum: 64 concurrent requests/);
+form.elements.max_duration_seconds.value='3';form.elements.max_duration_unit.value='min';
+updateSharedSettingsSummaries(readForm(true).config);
+assert.equal(form.elements.knee_max_duration_seconds.value,180);
+await resetKnee();
+assert.equal(limits(),',,');
+assert.match(renderReviewScope(readForm(true)),/Default maximum: 64 concurrent requests/);
+assert(renderPlanBounds(readForm(true).config,'review-limits').includes('64 (Knee only)'));
+knee().checked=false;captureFormDraft();renderNew();
+assert.equal(limits(),'128,7200,50000');
+knee().checked=true;captureFormDraft();renderNew();
+assert.equal(limits(),',,');
+setKneeLimit(form,'max_requests','300');
+knee().checked=false;captureFormDraft();renderNew();
+assert.equal(limits(),'128,7200,300');
 // A failed comparison cannot prefill a subsequent fresh New run.
 location.hash='#runs/saved';state.detail={{id:'saved',config}};
 state.baselines=[{{id:'failed-baseline',run_id:'saved',name:'Saved baseline'}}];state.prefillBaseline='';
@@ -266,7 +329,7 @@ assert.equal(strict.config.request_source,'builtin');assert.equal(strict.config.
 assert.equal(editable.request_source,'request_pack');assert.equal(state.config.request_source,'request_pack');
 const draft=await validatedSnapshot({{draft:true}});assert.equal(draft.config.request_source,'request_pack');
 // Strict source normalization does not hide a missing dataset from its consumers.
-for(const check of ['correctness','load']){{
+for(const check of ['correctness','load','knee']){{
   state.config={{...structuredClone(config),checks:[check],request_source:'request_pack',request_pack:null}};renderNew('custom');
   const consumer=await validatedSnapshot();assert.equal(consumer.config.request_source,'request_pack');
 }}
@@ -1070,6 +1133,7 @@ assert.match(cell.textContent,/insufficient evidence/);
 
 def test_ai_judge_configuration_evidence_and_evaluation_phase():
     from giraffe.capabilities import capabilities
+    from giraffe.request_pack import JUDGING_NOTICE
     from tests.test_ui_question_navigation import navigation_browser
 
     navigation_browser(r'''
@@ -1134,7 +1198,7 @@ assert.equal(renderJudging({...draft,request_source:'builtin'}),'');
 assert.equal(renderJudging({...draft,request_pack:{cases:[{scorer:'exact'}]}}),'');
 // Transactional Add/Remove/Save/Cancel runs against actual mounted forms above.
 state.config=structuredClone(config);
-state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config,data:{active:true,consumers:['correctness'],cases:[],stages:[],warnings:['AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.','Other warning'],judging:{active:true,ready:false,readiness_errors:['Missing <model>'],planned_call_upper_bound:12,judge_count:1}}};
+state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config,data:{active:true,consumers:['correctness'],cases:[],stages:[],warnings:[JUDGING_NOTICE,'Other warning'],judging:{active:true,ready:false,readiness_errors:['Missing <model>'],planned_call_upper_bound:12,judge_count:1}}};
 renderRequestPreview();markup=nodes['#request-pack-preview'].innerHTML;assert.match(markup,/Missing &lt;model&gt;/);assert(!markup.includes("Missing <model>"));assert.doesNotMatch(markup,/judge calls/);assert.doesNotMatch(markup,/AI judging runs after target traffic/);assert.match(markup,/Other warning/);assert.equal(state.requestPreview.data.warnings.length,2);
 const votes=[{judge:'<judge>',model:'<model>',url:'http://judge',status:'completed',verdict:true,reason:'<script>alert(1)</script>'},{judge:'second',status:'completed',verdict:false,reason:'Wrong quantity'}];
 markup=renderJudgement({status:'inconclusive',votes});assert.match(markup,/Tie/);assert.match(markup,/Disagreement/);assert.match(markup,/&lt;script&gt;/);assert(!markup.includes('<script>'));assert.match(markup,/&lt;judge&gt;/);
@@ -1148,6 +1212,8 @@ state.detail.progress={event:'request_finished',attempted:20,completed:19};rende
 `);
 """.replace("APP_PATH", json.dumps(str(static / "app.js"))).replace(
         "FORM_PATH", json.dumps((static / "form-config.mjs").as_uri()))
+    # The page hides this notice by its exact text, so the test uses the text the server sends.
+    script=script.replace("JUDGING_NOTICE", json.dumps(JUDGING_NOTICE))
     script=script.replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)

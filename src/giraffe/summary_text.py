@@ -492,6 +492,28 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _knee(data: dict, target: str) -> tuple[str, list[SectionLine]]:
+    tested = "–".join(map(str, dict.fromkeys(data.get("tested_range", [])))) or "none"
+    seconds = data.get("max_duration_seconds")
+    duration = f"{seconds:g} s" if seconds is not None else "not set"
+    lines = [
+        (0, f"Tested concurrency {tested} · Maximum per endpoint {number(data.get('cap'))}"),
+        (0, f"Total time limit {duration} · Total request limit {data.get('max_requests') or 'not set'}"),
+    ]
+    for point in data["points"]:
+        level = point["concurrency"]
+        label = (" · superseded" if point.get("superseded") else " · partial" if not point["complete"]
+                 else " · estimated knee" if level == data.get("knee") else "")
+        rate = point["throughput_rps"]
+        throughput = f"{rate:.4g} req/s" if rate is not None else "throughput unavailable"
+        latency = f"{point['p95_ms']:.4g} ms p95" if point["p95_ms"] is not None else "p95 unavailable"
+        lines.append((0, f"{level} concurrent{label} · {throughput} · {latency} · "
+                         f"{point['completed']}/{point['sent']} valid/sent · {point['errors']} errors · "
+                         f"{number(point['average_concurrency'], 2)}/{number(point['peak_concurrency'])} mean/peak in flight"))
+    lines.append((0, f"Discovery ended · {data['stop_reason']}"))
+    return titled("Knee discovery measurements", target), lines
+
+
 def _tool_attempts(rows: list[dict], target: str) -> tuple[str, list[SectionLine]]:
     lines = []
     for row in rows:
@@ -679,6 +701,20 @@ def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> li
     return lines
 
 
+MAX_TOKEN_ROWS = 10
+
+
+def token_comparison_lines(comparison: dict, target: str | None = None) -> list[SectionLine]:
+    """Render the described token comparison shared by run and compare."""
+    lines: list[SectionLine] = [(0, titled(comparison["title"], target or "", comparison["headline"]))]
+    lines.extend((1, f"{row['prompt']} ({row['scope']}; replies {row['replies']}): {row['result']}")
+                 for row in comparison["rows"][:MAX_TOKEN_ROWS])
+    if (more := len(comparison["rows"]) - MAX_TOKEN_ROWS) > 0:
+        lines.append((1, f"{number(more)} more in the JSON output."))
+    lines.extend((1, note) for note in comparison["notes"])
+    return lines
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
@@ -700,6 +736,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     for target in data["targets"]:
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
+        if "token_comparison" in target:
+            lines.extend(token_comparison_lines(target["token_comparison"], target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):
             continue
@@ -733,4 +771,4 @@ _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
     "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill,
-    "tool_attempts": _tool_attempts}
+    "tool_attempts": _tool_attempts, "knee": _knee}
