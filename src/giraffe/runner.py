@@ -79,6 +79,7 @@ from .first_answer import (
     first_answer_preparation_failure,
     first_answer_records,
 )
+from .first_request import MAX_ATTEMPTS, may_retry, server_answered
 from .fixtures import (
     FIXTURE_VERSION,
     custom_fixture_snapshot,
@@ -122,7 +123,13 @@ from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
 from .question_stack import question_images
-from .request_pack import pack_identity, pack_preview, pack_specs
+from .request_pack import (
+    pack_identity,
+    pack_preview,
+    pack_specs,
+    restart_first_settings,
+    restart_first_spec,
+)
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
     evaluate_access,
@@ -362,7 +369,9 @@ class _Run:
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
-        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.restart_first = restart_first_spec(config) if config.restart_target else None
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs, self.restart_first)
+                     if spec and question_images(spec.messages)]
         self.images = image_data(message for spec in questions for message in spec.messages)
         for spec in questions:
             spec.prepare_images()
@@ -926,6 +935,8 @@ async def _restart(run: _Run, target: Target) -> bool:
         return True
     observation = {"requested": True, "status": states.RESTART_BLOCKED, "readiness_ms": None,
                    "coverage": "Only this configured hook; individual backend restart unverified"}
+    if run.config.restart_first_case is not None:
+        observation["first_request"] = {"case_id": run.config.restart_first_case, "model_residency": None}
     run.observations[target.name]["restart"] = observation
     if not target.restart_command:
         observation["reason"] = "Explicit restart requires a configured restart_command"
@@ -1183,6 +1194,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     restart["health_polls"] = []
                     ended = "time"  # which exit ended readiness: time, stop, or the probe's record
                     record = None
+                    chosen = run.restart_first
+                    attempts = 0
                     while clock.monotonic() < ready_deadline:
                         if run.stop_reason(target.name):
                             ended = "stop"
@@ -1195,16 +1208,24 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                         restart["health_polls"].append({"elapsed_seconds": clock.monotonic()-run.start,
                                                         "ready": ready})
                         if ready:
-                            spec = response_specs(config, initial_batch)[0]
+                            if chosen is not None and not attempts:
+                                # The only evidence that the model was unloaded: read just before the first inference.
+                                restart["first_request"]["model_residency"] = await deployment.model_residency(
+                                    target, config, deadline=ready_deadline, stop=run.stop)
+                            attempts += 1
+                            spec = chosen or response_specs(config, initial_batch)[0]
                             probe = _spec(spec, states.SETUP_PROBE_READINESS).model_copy(update={"check_ids": []})
                             record = await run.request(target, client, probe, deadline_override=ready_deadline,
                                                        budget_exemption=states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS)
-                            if record and request_outcome(record) == "ok":
+                            answered = (server_answered(record) if chosen is not None
+                                        else record is not None and request_outcome(record) == "ok")
+                            if answered:
                                 record.check_ids = [name for name in ("access", "serving", "first_output")
                                                     if name in enabled]
                                 initial = [record]
-                            ended = "probe"
-                            break
+                            if chosen is None or initial or attempts == MAX_ATTEMPTS or not may_retry(record):
+                                ended = "probe"
+                                break
                         await asyncio.sleep(min(backoff, max(0, ready_deadline-clock.monotonic())))
                         backoff = min(5, backoff * 2)
                     restart["status"] = states.RESTART_READY if initial else states.RESTART_BLOCKED
@@ -1888,7 +1909,29 @@ def _budget_guidance(config, check_id=None):
             f"or select fewer checks. The plan has {plan['known_total']} known planned requests; adaptive traffic may need more.")
 
 
+def _first_question_guidance(config, first, others, check_id):
+    """Advice when the question chosen for the restart ran out of output; it has its own limit, not a check's."""
+    index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
+                       if case.fixture_id == first.workload["case_id"])
+    field = "max_output_tokens (--max-output-tokens)" if case.max_tokens is None else f"request_pack.cases.{index}.max_tokens"
+    advice = (f"raise {field} above {first.requested_max_tokens} for your question {case.fixture_id}, the first request after the "
+              "restart, or configure the model to produce the final answer within that limit")
+    # The question's later requests have the same limit, so this covers them too.
+    others = [r for r in others if r.workload.get("case_id") != case.fixture_id]
+    if any(_reasoning_budget(r) or r.score is None and r.score_code in {rc.ANSWER_TRUNCATED, rc.ANSWER_REPEATED_TEXT}
+           for r in others):
+        return f"{advice}; for the other requests, {_output_budget_guidance(config, others, check_id)}"
+    return advice + ", then rerun"
+
+
 def _output_budget_guidance(config, records, check_id):
+    first = next((r for r in records if r.scenario == states.SETUP_PROBE_READINESS
+                  and r.workload.get("request_source") == "request_pack"), None)
+    if first is not None:
+        others = [r for r in records if r is not first]
+        if _reasoning_budget(first):
+            return _first_question_guidance(config, first, others, check_id)
+        return _output_budget_guidance(config, others, check_id)
     unscored = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length" and r.score is None]
     looped = [r for r in unscored if r.score_code == rc.ANSWER_REPEATED_TEXT]
     if looped:
@@ -2695,6 +2738,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                    ("requested_input_tokens", None), ("requested_output_tokens", None)):
                 if spec[field] == default:
                     del spec[field]
+    first_settings = restart_first_settings(config)
     manifest = {**_base_manifest(public_config),
                 **({"gateway_access_workload_version": workload_identity["workload_versions"]["gateway_access"]}
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
@@ -2707,7 +2751,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                        for key in PUBLIC_CHECK_NAMES if key not in CORE_CHECKS},
                 "effective_checks": {name: public_config.effective_check(name) for name in public_config.checks},
                 "default_check_limits": {name: public_config.default_limit_fields(name) for name in public_config.checks},
-                "effective_initial": public_config.effective_initial(),
+                **({"effective_restart_first": first_settings} if first_settings else {}),
+                # On a single restarted target the chosen question replaces the built-in request.
+                **({"effective_initial": public_config.effective_initial()}
+                   if first_settings is None or len(config.targets) > 1 else {}),
                 "fixture_pack": {"version": FIXTURE_VERSION, "custom": config.custom_fixtures,
                                  "custom_sha256": run.custom_sha256,
                                  "builtin_sha256": (None if run.pack_specs and set(config.checks) <= {"load", "correctness"}

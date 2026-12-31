@@ -24,6 +24,7 @@ from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_
                       PREFILL_SCOPE, THRESHOLDS, saved_settings,
                       server_wide_row, summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, ollama_version, request_count_breakdown, request_count_summary
+from .first_request import first_request_lines
 from .server_errors import server_error_lines
 from .speculation import observe_speculation
 
@@ -633,7 +634,7 @@ def response_warning_summary(report: RunReport) -> dict[str, int | list[Response
 
 
 def _sections(report: RunReport, prefill: dict[str, tuple[dict, str]]) -> list[ExtraSection]:
-    sections = []
+    sections = [ExtraSection("first_request", target, lines) for target, lines in first_request_lines(report).items()]
     if warnings := response_warning_summary(report):
         sections.append(ExtraSection("response_warnings", "", warnings))
     for check in report.checks:

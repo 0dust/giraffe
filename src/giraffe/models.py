@@ -2154,6 +2154,8 @@ class RunConfig(Model):
     ca_bundle: str | None = None
     proxy: str | None = None
     restart_target: str | None = None
+    # ID of the saved question sent as the first inference request after the restart; None sends the built-in one.
+    restart_first_case: str | None = None
     limits: Limits = Field(default_factory=Limits)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
 
@@ -2319,6 +2321,17 @@ class RunConfig(Model):
                 raise ValueError("a target cannot be its own parent")
         if self.restart_target and self.restart_target not in names:
             raise ValueError("restart_target must name one configured target")
+        if self.restart_first_case is not None:
+            fields = {"fields": ["restart_first_case"]}
+            cases = self.request_pack.cases if self.request_source == "request_pack" and self.request_pack else []
+            if self.restart_first_case not in {case.fixture_id for case in cases}:
+                raise PydanticCustomError("restart_first_case",
+                    "restart_first_case must be the ID of one of this run's saved questions; none has the ID {case}.",
+                    {"case": repr(self.restart_first_case), **fields})
+            if self.restart_target and self.overlap_models and len(names) > 1:
+                raise PydanticCustomError("restart_first_case",
+                    "restart_first_case needs targets tested one after another: with overlap_models, another target's "
+                    "requests could reach the restarted server first.", {**fields, "values": {"overlap_models": True}})
         reserved = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n"}
         if reserved.intersection(self.request_options):
             raise ValueError("request_options cannot override model/messages/stream/token budget/n")
@@ -2341,9 +2354,17 @@ class RunConfig(Model):
         if self.request_pack is None:
             raise ValueError("request_pack is required for the selected request source")
 
+    def sent_pack_cases(self) -> list[RequestPackCase]:
+        """The saved questions this run sends: all of them in a check that uses them, or only the one after a restart."""
+        if self.request_source != "request_pack" or not self.request_pack:
+            return []
+        if {"load", "correctness"}.intersection(self.checks):
+            return self.request_pack.cases
+        return [case for case in self.request_pack.cases
+                if self.restart_target and case.fixture_id == self.restart_first_case]
+
     def validate_pack_images(self) -> None:
-        if (self.request_source == "request_pack" and self.request_pack
-                and {"load", "correctness"}.intersection(self.checks) and self.request_pack.images_omitted):
+        if any(images_omitted(message.content) for case in self.sent_pack_cases() for message in case.messages):
             raise PydanticCustomError("request_pack_images_omitted",
                 "These questions come from a saved run, which does not keep image data. "
                 "Load the original request pack (--request-pack FILE) before running them.",

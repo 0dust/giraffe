@@ -45,7 +45,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from anyio import CancelScope
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from giraffe import clock
 from . import states
@@ -782,6 +782,16 @@ class StartRun(SessionCredentials):
     baseline_id: str | None = None
     mode: Literal["normal", "cold-start"] = "normal"
     restart_target: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_restart_target(cls, value):
+        """Validate the configuration that will run: some of its rules apply only when a server is restarted."""
+        if isinstance(value, dict) and value.get("mode") == "cold-start" and value.get("restart_target"):
+            config = value.get("config")
+            if isinstance(config, dict) and not config.get("restart_target"):
+                value = value | {"config": config | {"restart_target": value["restart_target"]}}
+        return value
 
 
 class CleanupRequest(CleanupCriteria):
@@ -2994,9 +3004,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                            if target.name == body.restart_target), None)
             if target is None or not target.restart_command:
                 raise HTTPException(422, "Cold start requires a named target with a restart command")
-            if config.restart_target and config.restart_target != body.restart_target:
+            if config.restart_target != body.restart_target:
                 raise HTTPException(422, "Restart targets must match")
-            config = config.model_copy(update={"restart_target": body.restart_target})
         if custom_fixtures_used(config):
             try:
                 load_custom_fixtures(config.custom_fixtures)

@@ -26,7 +26,7 @@ from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
-from giraffe.request_pack import active_pack, pack_summary, pack_settings
+from giraffe.request_pack import active_pack, pack_summary, pack_settings, restart_first_settings, sends_restart_first_case
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
 from giraffe.tool_checks import tool_cases
@@ -1257,19 +1257,34 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         response = {batch.scenario: batch for batch in response_batches(config)}
     initial_batch = response.get("initial")
     initial = initial_batch is not None
-    if initial_batch or config.restart_target:
+    first_case = config.restart_first_case if sends_restart_first_case(config) else None
+    # The chosen question replaces the built-in request on the restarted target; other targets still send it.
+    if (initial_batch or config.restart_target) and (first_case is None or initial_batch and len(config.targets) > 1):
         preparation_batch = initial_batch or initial_response_batch(config)
         owner = preparation_batch.output_cap_check
         warn_output_space("Initial connection" if initial else "Restart readiness",
                           preparation_batch.max_output_tokens, config.context_limit,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
+    elif warm_batch := response.get("warm"):
+        # Otherwise covered by the warning above, because both take the same limit.
+        owner = warm_batch.output_cap_check
+        warn_output_space("Warm requests", warm_batch.max_output_tokens, config.context_limit,
+                          f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
+    if first_case is not None:
+        index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
+                           if case.fixture_id == first_case)
+        warn_output_space("First request after restart", restart_first_settings(config)["max_output_tokens"], config.context_limit,
+                          "max_output_tokens" if case.max_tokens is None else f"request_pack.cases.{index}.max_tokens")
     if initial_batch:
         add("initial", initial_batch.count,
             "One generated request checks the connection. Time to first text uses this same request.",
             title=CHECK_NAMES["access"])
     if config.restart_target:
         add("restart_readiness", None,
-            f"GET readiness polls for {config.restart_target}, then one inference probe outside the request budget.",
+            f"GET readiness polls for {config.restart_target}, then " + (
+                "one inference probe outside the request budget." if first_case is None else
+                f"your question {first_case} as the first request, outside the request budget. It is sent once more "
+                "only if it times out or the server is not ready to answer it."),
             kind="bounded", title="Restart readiness")
     if warm_batch := response.get("warm"):
         add("warm", warm_batch.count, "Repeated connection requests reused to compare response timing and mixed-length requests.",
@@ -1607,7 +1622,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if evaluator["active"]:
         warnings.append("AI judge calls run separately from the target request budget and send cases and generated answers to each judge.")
         warnings.extend(evaluator["readiness_errors"])
-    if config.request_source == "request_pack" and not pack_selected:
+    if config.request_source == "request_pack" and not pack_selected and first_case is None:
         warnings.append("Your dataset is inactive: select Answer correctness or Capacity under load to use it.")
     if config.overlap_models and target_count > 1:
         warnings.append("Models run at the same time and share Max concurrency. Their actual overlap depends on when request slots become free.")
@@ -1816,8 +1831,8 @@ def image_warnings(config: RunConfig | ConfigDraft) -> list[str]:
     from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
     from giraffe.question_stack import question_images
 
-    if active_pack(config):
-        count = sum(question_images(case.messages) > 0 for case in config.request_pack.cases)
+    if cases := config.sent_pack_cases():
+        count = sum(question_images(case.messages) > 0 for case in cases)
     elif custom_fixtures_used(config):
         try:
             count = sum(question_images(spec.messages) > 0 for spec in load_custom_fixtures(config.custom_fixtures))
@@ -1886,6 +1901,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
     correctness_history = correctness_guidance(config, observations)
     warnings.extend(row["message"] for row in arrival_history if row["status"] == "warning")
     warnings.extend(row["message"] for row in correctness_history if row["status"] == "warning")
+    first_settings = restart_first_settings(config)
     return {**timing, "context_windows": effective_windows, "arrival_history": arrival_history, "correctness_history": correctness_history,
             "count_kind": kind, "planned_per_target": planned,
             **({"request_count_label": request_count_label} if load_plan else {}),
@@ -1896,7 +1912,10 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "load_test": load_plan,
             "request_settings": {check: (pack_settings(config) if check == "correctness" and pack_selected
                                          else config.effective_check(check)) for check in config.checks},
-            "initial_request_settings": config.effective_initial(),
+            **({"restart_first_request_settings": first_settings} if first_settings else {}),
+            # On a single restarted target the chosen question replaces the built-in request.
+            **({"initial_request_settings": config.effective_initial()}
+               if first_settings is None or len(config.targets) > 1 else {}),
             "baseline_comparison": {"regression_percent": config.limits.regression_percent,
                                     "regression_rate_points": config.limits.regression_rate_points,
                                     "field": "limits.regression_percent",

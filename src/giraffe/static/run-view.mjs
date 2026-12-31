@@ -1391,7 +1391,8 @@ function renderRequestCounts(report,detail=null) {
 function requestWithEvidence(record) {return viewState.findingEvidence.id===source.detail?.id?viewState.findingEvidence.records.get(record.id)||record:record;}
 function requestQuestion(record,report) {
   const value=requestWithEvidence(record),config=reportConfig(report);
-  const question=config.request_pack?.cases?.find(item=>value.fixture_id===`pack:${item.fixture_id}`||value.fixture_id===item.fixture_id);
+  const caseID=value.workload?.case_id;
+  const question=config.request_pack?.cases?.find(item=>caseID!=null?item.fixture_id===caseID:value.fixture_id===`pack:${item.fixture_id}`||value.fixture_id===item.fixture_id);
   const messages=value.evaluation?.messages || value.messages || question?.messages || [];
   const content=[...messages].reverse().find(message=>message.role==='user')?.content;
   const text=(typeof content==='string'?content:Array.isArray(content)?content.filter(part=>part.type==='text').map(part=>part.text).join(' '):value.prompt || '').replace(/\s+/g,' ').trim();
@@ -2378,7 +2379,7 @@ function renderReport() {
   ${renderStartingGpuMemory(report)}
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
-  ${renderResponseWarnings(report.response_warning_summary)}
+  ${renderFirstRequest(report)}${renderResponseWarnings(report.response_warning_summary)}
   ${actions.renderSavedAnalysis?.()||''}
   ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}
   <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>${renderResultsJump()}
@@ -2411,6 +2412,11 @@ function renderServerErrors(report) {
   const groups=Object.entries(report.server_errors||{}).filter(([,group])=>group.lines?.length);
   if(!groups.length)return '';
   return `<div class="notice warning server-errors">${groups.flatMap(([target,group])=>group.lines.map(line=>`<p>${escape(multiTarget(report)?`${target} · ${line}`:line)}</p>`)).join('')}</div>`;
+}
+function renderFirstRequest(report) {
+  // Lines derived once in Python (first_request.py), identical to the terminal summary's.
+  const first=report.first_request;if(!first)return '';
+  return Object.entries(first.targets).map(([target,lines])=>`<div class="notice first-request"><p><strong>${escape(multiTarget(report)?`${first.title} · ${target}`:first.title)}</strong></p>${lines.map(line=>`<p>${escape(line)}</p>`).join('')}</div>`).join('');
 }
 async function loadFindingEvidence() {
   const t=reportToken(),detail=source.detail,report=detail?.report;

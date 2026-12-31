@@ -725,6 +725,55 @@ then one inference verifies readiness. Poll observations and the inference probe
 are recorded separately and consume neither the shared request budget nor the
 error allowance.
 
+### Choosing the first request after a restart
+
+The readiness inference is the first one the restarted server receives, so it absorbs
+any model loading. By default it is a short built-in question. To time one of your own
+saved questions instead, name it with `--first-case`, choose it under **First request
+after restart** in the browser, or set `restart_first_case` in the configuration:
+
+```bash
+giraffe cold-start --config giraffe.yaml --restart local --first-case refund-policy
+```
+
+Giraffe then sends that question first, with its own messages, tools, options and
+output cap. Its other settings come from the selected Load test or Answer correctness
+check, or from the run's defaults when neither is selected. No built-in inference,
+warm-up or capability probe precedes it; health polls and metrics reads are GET
+requests. The report's **First request after restart** section names the question and
+gives its time to first visible answer and completion time, separately from the time
+from restart to ready.
+
+- A question with [images](#images-in-saved-questions) can be chosen. The report keeps no image
+  data, so rerunning a saved run needs `--request-pack FILE`, even when no selected check uses
+  your questions.
+- The request is not scored, and an AI judge never sees it. The question still runs
+  normally in the checks that use your questions.
+- As with the built-in question, the attempt that made the server ready counts toward
+  Endpoint response and Response validity when they are selected. **First answer does
+  not judge it:** that verdict and its p95 come from the later, warm requests, so a slow
+  first request does not fail your first-answer limit. Read its time in this section.
+- If the first attempt times out, loses its connection, or gets HTTP 429 or 5xx, the
+  report keeps that outcome and Giraffe sends the question once more, shown as
+  **Retry**, while readiness time remains. Other failures are not sent again. A retry
+  is not a cold measurement: the first attempt may have loaded the model.
+- Readiness time limits both attempts. With the default limits (`readiness_timeout_seconds`
+  180, `request_timeout_seconds` 300) a load that outlasts readiness leaves no time for a
+  retry. Raise `readiness_timeout_seconds` above the slowest load you expect.
+- A reply that spends its whole output cap on reasoning proves the server is ready. It
+  makes Response validity inconclusive, as it would in any run. Endpoint response can
+  still pass on the later requests.
+- A baseline compares this request only when the question's messages and options are the
+  same in both runs. After an edit the comparison is inconclusive, even if the ID is kept.
+- The report says whether the model was loaded only when `deployment.discovery: ollama`
+  let Giraffe read that just before the first attempt. Otherwise it is reported as
+  unknown; a restart or a slow first answer does not establish it.
+- The time to first visible answer needs streaming and answer text. It is not observed
+  for a tool-call reply.
+- Test the targets one after another: `overlap_models` with several targets is refused,
+  because another target's requests could reach the restarted server first. Giraffe
+  cannot see requests that other clients send.
+
 ## Streaming generation pace
 
 Generation pace is a client-observed estimate using output token counts at the
@@ -2063,7 +2112,9 @@ gives `unknown`. These observations describe the responding endpoint's inventory
 Establishing a cold start, explaining first-response latency or checking other
 replicas requires additional evidence. A separately requested UI connection test
 may load the model before the run starts. A deliberate restart can change
-residency between observations. [Ollama running-model inventory](https://docs.ollama.com/api/ps)
+residency between observations. When a saved question is
+[the first request after a restart](#choosing-the-first-request-after-a-restart), a third read
+just before it is saved as `restart.first_request.model_residency`. [Ollama running-model inventory](https://docs.ollama.com/api/ps)
 
 ### Model placement
 

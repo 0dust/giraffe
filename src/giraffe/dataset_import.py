@@ -163,7 +163,7 @@ def try_example_config(draft: ConfigDraft, fixture_id: str, target_name: str) ->
     selected_target["deployment"].update(discovery="none", expected_placement=None, collector_url=None,
                                          metadata_file=None)
     values.update(targets=[selected_target], checks=["correctness"], max_requests=1,
-                  restart_target=None, custom_fixtures=None, overlap_models=False,
+                  restart_target=None, restart_first_case=None, custom_fixtures=None, overlap_models=False,
                   request_pack={"version": 1, "cases": [case.model_dump(mode="json")]},
                   max_output_tokens=effective.get("max_output_tokens", draft.max_output_tokens),
                   request_timeout_seconds=effective.get("request_timeout_seconds", draft.request_timeout_seconds),
