@@ -372,7 +372,7 @@ async def _execute(run, target, client, *, deferred=False):
             observation.update(reason="Read-only gateway spend logs were unavailable within the remaining run budget.",
                                planned_requests=planned, observed_requests=0,
                                collection_attempts=0, collection_complete=False)
-            labels[target.name] = [_reader_unavailable(reader_status)]
+            labels[target.name] = [_reader_unavailable(reader_status, run_budget=True)]
             return
     marker = "giraffe-" + uuid.uuid4().hex
     start_date = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -507,7 +507,7 @@ async def _execute(run, target, client, *, deferred=False):
                       and (attempts < len(POLL_FRACTIONS) or deadline < settle_deadline
                            or (clock.monotonic() >= deadline and not assessment.get("collection_complete")))):
                     assessment.update(reason="The final spend-log read could not qualify within the run budget.")
-                    labels[target.name] = [rc.reason("spend_log_collection_incomplete", attempts=attempts)]
+                    labels[target.name] = [rc.reason("spend_log_collection_incomplete", attempts=attempts, run_budget=True)]
     except asyncio.CancelledError:
         cancelled = True
         if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
@@ -562,11 +562,11 @@ def _not_exercised(run, target, planned=None):
     return rc.reason("gateway_not_exercised", stopped_by=stopped_by, planned=planned)
 
 
-def _reader_unavailable(status):
+def _reader_unavailable(status, *, run_budget=False):
     """spend_logs_unavailable, with the reader's HTTP status when the preflight returned one."""
     if type(status) is int:
-        return rc.reason("spend_logs_unavailable", http_status=status)
-    return rc.reason("spend_logs_unavailable")
+        return rc.reason("spend_logs_unavailable", http_status=status, run_budget=run_budget)
+    return rc.reason("spend_logs_unavailable", run_budget=run_budget)
 
 
 def result(run, target):

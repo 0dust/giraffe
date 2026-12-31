@@ -17,6 +17,7 @@ from giraffe.fixtures import builtin_fixtures
 from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.request_outcome import request_outcome
 from giraffe.sglang_traces import TraceTail, terminal_spans
+from tests.check_text import shown
 from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
 
@@ -406,7 +407,7 @@ def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_pa
         assert diagnosis in backend["followup_summary"]
         assert diagnosis in followup["summary"]
         assert diagnosis in check.summary
-        assert "inspect the server-stop probe's generation request and fix the server error or timeout" in check.summary
+        assert "Inspect the server-stop probe's generation request and fix the server error or timeout" in check.advice
         assert stopped["status"] == "inconclusive"
         assert answer["status"] == "pass"
     if mode == "answer_mismatch":
@@ -416,7 +417,7 @@ def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_pa
         assert answer["status"] == "fail" and answer["copy_cause"] == "condition"
         assert answer["label"] == "Reply received, copy score failed"
         assert (answer["replies_received"], answer["replies_attempted"]) == (2, 2)
-        assert "protocol failures" not in check.summary
+        assert "protocol failures" not in shown(check)
         assert_reasons(check, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
                        sentence="answers went wrong only with cancellation")
     if mode == "followup_error":
@@ -484,7 +485,7 @@ def test_exhausted_server_stop_generation_names_budget_without_failing(monkeypat
     assert diagnosis in followup["summary"]
     assert_reasons(check, "reasoning_budget_exhausted", fixture="generation",
                    sentence="server-stop probe's generation request exhausted its output budget")
-    assert "raise max_output_tokens" in check.summary
+    assert "Raise max_output_tokens" in check.advice
 
 
 @pytest.mark.parametrize("max_requests", range(1, 11))
@@ -504,7 +505,7 @@ def test_response_without_a_request_id_names_that_and_claims_no_trace_wait(monke
     assert (stopped["status"], stopped["reason"]) == ("inconclusive", "request_id_missing")
     assert check.metrics["mechanism_cause"] == "server_request_id_missing"
     assert "request ID" in check.summary and "arrived within" not in check.summary
-    assert "GIRAFFE_TRACE_MODEL" not in check.summary
+    assert "GIRAFFE_TRACE_MODEL" not in shown(check)
 
 
 def test_probe_cancelled_after_trace_opened_is_interrupted_not_unconfigured(monkeypatch, tmp_path):

@@ -7,6 +7,7 @@ import pytest
 from giraffe import runner
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, RunConfig
+from tests.check_text import shown
 from tests.clock_helpers import seam_time
 from tests.virtual_clock import run_virtual
 from giraffe import clock
@@ -61,7 +62,7 @@ async def test_preheader_timeout_is_not_authentication_or_transport_failure():
         check_ids=["access"], started_at="now", status="timeout", error="request deadline exceeded")]
     result = next(c for c in runner._checks(run, cfg.targets[0]) if c.id == "access")
     assert result.status == "inconclusive"
-    assert "timeout" in result.summary.lower() and "Authentication" not in result.summary
+    assert "timeout" in shown(result).lower() and "Authentication" not in shown(result)
 
 
 @pytest.mark.parametrize("acceptance,highest,non_monotonic", [

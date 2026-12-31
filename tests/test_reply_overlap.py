@@ -209,7 +209,7 @@ assert(!detail(report([check('correctness','pass')])).includes('finding-check-ov
 @pytest.mark.parametrize("total,server_advice", [(1, False), (2, True)])
 def test_explicit_limit_blames_the_server_only_when_answers_could_overlap(check_id, total, server_advice):
     result = checked(replies(1, total, check_ids=[check_id], scenario=f"{check_id}_c4"), check_id)
-    summary = runner._verdict_summary(result, configuration(checks=[check_id], concurrency=4), [], "", None)
+    _, advice = runner._verdict_summary(result, configuration(checks=[check_id], concurrency=4), [], "", None)
     assert result.status == "inconclusive"
-    assert ("raise the parallel request limit" in summary) is server_advice
-    assert ("rerun with at least 2 scored answers" in summary) is not server_advice
+    assert ("Raise the parallel request limit" in advice) is server_advice
+    assert ("Rerun with at least 2 scored answers" in advice) is not server_advice

@@ -13,6 +13,7 @@ from giraffe import clock, runner, states
 from giraffe import reason_codes as rc
 from giraffe.fixtures import TRUNCATED_ANSWER
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
+from tests.check_text import shown
 from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
 
@@ -183,10 +184,10 @@ def test_overlap_verdict_explains_plain_reason_and_rerun_settings(monkeypatch, c
         assert "streaming was disabled" in check.summary
         assert "could not be checked under concurrent load" in check.summary
         # Engine not identified: the shared neutral remedy, never a guessed engine setting.
-        assert "parallel request limit of the server" in check.summary and "--simultaneous-limit 1 --default-concurrency 1" in check.summary
-        assert "OLLAMA_NUM_PARALLEL" not in check.summary and "with streaming on" in check.summary
-        assert "sequentially" in check.summary
-        assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
+        assert "parallel request limit of the server" in check.advice and "--simultaneous-limit 1 --default-concurrency 1" in check.advice
+        assert "OLLAMA_NUM_PARALLEL" not in shown(check) and "with streaming on" in check.advice
+        assert "sequentially" in check.advice
+        assert "--concurrency 2" not in shown(check) and "--samples" not in shown(check)
 
     run_virtual(monkeypatch, scenario())
 
@@ -213,10 +214,10 @@ def test_serialized_server_overlap_remedy_preserves_sequential_scope(client, mon
         if concurrency > 1:
             assert "could not be checked under concurrent load" in check.summary
             assert "server concurrency is unverified" in check.summary
-            assert "parallel request limit of the server" in check.summary and "OLLAMA_NUM_PARALLEL" not in check.summary
-            assert f"to at least {concurrency}" in check.summary
-            assert "--simultaneous-limit 1 --default-concurrency 1" in check.summary and "sequentially" in check.summary
-            assert "--concurrency 2" not in check.summary and "--samples" not in check.summary
+            assert "parallel request limit of the server" in check.advice and "OLLAMA_NUM_PARALLEL" not in check.advice
+            assert f"to at least {concurrency}" in check.advice
+            assert "--simultaneous-limit 1 --default-concurrency 1" in check.advice and "sequentially" in check.advice
+            assert "--concurrency 2" not in shown(check) and "--samples" not in shown(check)
 
     run_virtual(monkeypatch, scenario())
 
@@ -228,13 +229,13 @@ def test_serial_timing_sample_remedy_changes_the_serial_sample_count(monkeypatch
             limits=Limits(min_samples=5, first_output_ms=1000, latency_ms=1000)))
         check = next(c for c in report.checks if c.id == check_id)
         assert check.status == "inconclusive"
-        assert "--samples" in check.summary and "at least 5" in check.summary
-        assert "idle load-generator" not in check.summary
-        assert "concurrency of at least 2" not in check.summary
+        assert "--samples" in check.advice and "at least 5" in check.advice
+        assert "idle load-generator" not in shown(check)
+        assert "concurrency of at least 2" not in shown(check)
         if check_id == "first_output":
-            assert "test_options.first_output.samples" not in check.summary
+            assert "test_options.first_output.samples" not in shown(check)
         else:
-            assert "test_options.generation.samples" in check.summary
+            assert "test_options.generation.samples" in check.advice
         enough = await runner.run_suite(config(checks=[check_id], samples=5,
             limits=Limits(min_samples=5, first_output_ms=1000, latency_ms=1000)))
         assert next(c for c in enough.checks if c.id == check_id).status == "pass"
@@ -259,7 +260,7 @@ def test_timing_sampling_stopped_by_budget_names_the_budget(reason, expected):
     state.unfinished["service"].add("first_output")
     result = next(c for c in runner._checks(state, settings.targets[0]) if c.id == "first_output")
     assert expected in result.summary
-    assert "set samples" not in result.summary
+    assert "set samples" not in shown(result).lower()
 
 
 def test_unscored_measurement_at_token_cap_keeps_timing_sample_remedy():
@@ -270,9 +271,9 @@ def test_unscored_measurement_at_token_cap_keeps_timing_sample_remedy():
     result = CheckResult(id="generation", title="Generation", target="service", status="inconclusive",
                          summary="Too few timing samples.", metrics={"reason_code": "insufficient_timing_samples"})
     record = request().model_copy(update={"score": None, "finish_reason": "length", "requested_max_tokens": 128})
-    summary = runner._verdict_summary(result, settings, [record], "")
-    assert "--samples" in summary and "at least 5" in summary
-    assert "max_output_tokens" not in summary
+    _, advice = runner._verdict_summary(result, settings, [record], "")
+    assert "--samples" in advice and "at least 5" in advice
+    assert "max_output_tokens" not in advice
 
 
 def test_uncapped_budget_remediation_is_never_blank():
@@ -280,8 +281,9 @@ def test_uncapped_budget_remediation_is_never_blank():
 
     settings = config(checks=["correctness"], max_requests=None, max_duration_seconds=None)
     result = CheckResult(id="correctness", title="Correctness", target="service", status="inconclusive",
-                         summary="No applicable requests completed within the run budget.")
-    assert "To conclude, ." not in runner._verdict_summary(result, settings, [], "")
+                         summary="No applicable requests completed within the run budget.",
+                         reasons=[rc.reason("no_applicable_requests_completed")])
+    assert runner._verdict_summary(result, settings, [], "") == (result.summary, None)
 
 
 def test_different_observed_model_warns_without_failing_answers(client, monkeypatch):
@@ -380,8 +382,7 @@ def test_error_threshold_stop_has_actionable_remediation_without_run_caps(client
         assert report.abort_reason == "error threshold reached"
         result = check(report, "correctness")
         assert result.status == "inconclusive"
-        assert "request errors" in result.summary and "fix the error cause" in result.summary
-        assert "To conclude, ." not in result.summary
+        assert "request errors" in result.summary and "fix the error cause" in result.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -399,7 +400,7 @@ def test_error_threshold_stop_preserves_connection_cause_for_unfinished_checks(c
         result = check(report, "correctness")
         assert result.status == "inconclusive"
         assert result.summary.startswith("Could not connect to http://localhost:1234 (ConnectError); no checks could run")
-        assert "request errors" in result.summary and "fix the error cause" in result.summary
+        assert "request errors" in result.summary and "fix the error cause" in result.advice
         assert result.remediation["code"] == "endpoint_unavailable"
 
     run_virtual(monkeypatch, scenario())
@@ -421,7 +422,7 @@ def test_capped_answer_summary_does_not_claim_inference_failed(client, monkeypat
         assert all(record.status == "completed" for record in report.requests)
         assert "no complete, locally scored answer" in result.summary
         assert "inference or answer evaluation did not complete" not in result.summary
-        assert "max_output_tokens" in result.summary
+        assert "max_output_tokens" in result.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -442,8 +443,8 @@ def test_serial_generation_measurement_remedy_does_not_raise_concurrency():
     assert check.metrics["measured_gap_samples"] == 0
     assert check.metrics["missing_timing_metrics"] == ["stream_gap_ms"]
     assert check.status == "inconclusive"
-    assert "stream: true" in check.summary and "buffering" in check.summary
-    assert "concurrency of at least 2" not in check.summary
+    assert "stream: true" in check.advice and "buffering" in check.advice
+    assert "concurrency of at least 2" not in shown(check)
 
 
 SUITE_CAP = ("max_output_tokens (--max-output-tokens, or in the web UI: Launch step > "
@@ -484,9 +485,9 @@ def test_builtin_output_budget_remedy_names_effective_configured_allowance(clien
             if result.id not in checks:
                 continue
             assert result.status == "inconclusive"
-            assert f"raise {field} above {allowance}" in result.summary
-            assert "increasing max_output_tokens alone will not" not in result.summary
-            assert "test_options.access.max_output_tokens" not in result.summary
+            assert f"Raise {field} above {allowance}" in result.advice
+            assert "increasing max_output_tokens alone will not" not in shown(result)
+            assert "test_options.access.max_output_tokens" not in shown(result)
 
     run_virtual(monkeypatch, scenario())
 
@@ -498,7 +499,7 @@ def test_explicit_suite_cap_is_sent_unchanged_and_named(client, monkeypatch):
         report = await runner.run_suite(config(checks=checks, max_output_tokens=64))
         assert {record.requested_max_tokens for record in report.requests} == {64}
         for check_id in checks:
-            assert f"raise {SUITE_CAP} above 64 " in check(report, check_id).summary
+            assert f"Raise {SUITE_CAP} above 64 " in check(report, check_id).advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -526,7 +527,7 @@ def test_shared_check_remedy_names_the_cap_of_the_exhausted_requests(client, mon
             test_options={name: {"max_output_tokens": cap} for name, cap in options.items()}))
         result = check(report, judged)
         assert result.status == "inconclusive"
-        assert f"raise {field} above {allowance} " in result.summary
+        assert f"Raise {field} above {allowance} " in result.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -536,8 +537,8 @@ def test_each_check_names_its_own_cap_when_every_request_is_exhausted(client, mo
         exhaust_reasoning(client, monkeypatch)
         report = await runner.run_suite(config(checks=["serving", "correctness"], max_output_tokens=128,
                                               test_options={"serving": {"max_output_tokens": 100}}))
-        assert "raise test_options.serving.max_output_tokens above 100 " in check(report, "serving").summary
-        assert f"raise {SUITE_CAP} above 128 " in check(report, "correctness").summary
+        assert "Raise test_options.serving.max_output_tokens above 100 " in check(report, "serving").advice
+        assert f"Raise {SUITE_CAP} above 128 " in check(report, "correctness").advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -563,7 +564,7 @@ def test_good_answers_that_end_at_their_cap_do_not_choose_the_remedy(client, mon
             test_options={"correctness": {"max_output_tokens": 16}}))
         assert any(record.finish_reason == "length" and record.valid and answered in record.check_ids
                    for record in report.requests)
-        assert f"raise {field} above {allowance} " in check(report, "serving").summary
+        assert f"Raise {field} above {allowance} " in check(report, "serving").advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -608,8 +609,8 @@ def test_missing_cap_usage_remedy_does_not_raise_output_budget(client, monkeypat
         check = next(c for c in report.checks if c.id == "cancellation")
         assert check.status == "inconclusive"
         assert "Output token usage" in check.summary
-        assert "completion token usage" in check.summary
-        assert "raise max_output_tokens" not in check.summary
+        assert "completion token usage" in check.advice
+        assert "raise max_output_tokens" not in shown(check).lower()
 
     run_virtual(monkeypatch, scenario())
 
@@ -623,8 +624,8 @@ def test_budget_verdict_has_real_plan_minimum(monkeypatch, client):
         minimum = request_plan(configured)["known_total"]
         check = next(c for c in report.checks if c.id == "correctness")
         assert check.status == "inconclusive"
-        assert f"max_requests (or --max-requests) to at least {minimum}" in check.summary
-        assert "select fewer checks" in check.summary
+        assert f"max_requests (or --max-requests) to at least {minimum}" in check.advice
+        assert "select fewer checks" in check.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -636,8 +637,8 @@ def test_sustained_verdict_names_required_duration(monkeypatch, client):
             max_duration_seconds=.12, limits=Limits(min_samples=2, recovery_max_ratio=3)))
         check = next(c for c in report.checks if c.id == "recovery")
         assert check.status == "inconclusive"
-        assert "0.5 seconds" in check.summary
-        assert "2 successful" in check.summary
+        assert "0.5 seconds" in check.advice
+        assert "2 successful" in check.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -668,7 +669,7 @@ def test_timing_failure_summary_names_observed_limit_and_server_remedy(monkeypat
         check = next(c for c in report.checks if c.id == "first_output")
         assert check.status == "fail"
         assert "first output 2 ms > allowed 1 ms" in check.summary
-        assert "fix the first-output delay" in check.summary
+        assert "fix the first-output delay" in check.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -710,7 +711,7 @@ def test_wrong_answer_summary_has_expected_and_received(monkeypatch, client):
         assert ("Wrong while requests overlapped and never sent alone: correctness.arithmetic.v1, "
                 "correctness.extraction.v2;") in check.detail
         assert "not the cause" not in check.detail
-        assert "--simultaneous-limit 1 --default-concurrency 1" in check.summary
+        assert "--simultaneous-limit 1 --default-concurrency 1" in check.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -721,7 +722,7 @@ def test_all_unfinished_default_verdicts_offer_a_remedy(monkeypatch, client):
             max_requests=32, concurrency=4, max_duration_seconds=.01))
         unfinished = [check for check in report.checks if check.status in {"fail", "inconclusive"}]
         assert any(check.id == "load" for check in unfinished)
-        assert all("To conclude," in check.summary or "--max-duration" in check.summary for check in unfinished), [(check.id, check.summary) for check in unfinished]
+        assert all(check.advice for check in unfinished), [(check.id, check.summary) for check in unfinished]
 
     run_virtual(monkeypatch, scenario())
 
@@ -1216,9 +1217,9 @@ def test_missing_optional_telemetry_does_not_block_api(monkeypatch):
         assert check(report, "gpu").status == "inconclusive"
         assert report.overall == "pass"
         assert check(report, "gpu").metrics["unavailable_families"]
-        summary = check(report, "gpu").summary
-        assert "GPU metrics exporter" in summary
-        assert "complete scored answers" not in summary
+        advice = check(report, "gpu").advice
+        assert "GPU metrics exporter" in advice
+        assert "complete scored answers" not in advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -1353,7 +1354,7 @@ def test_context_reports_when_output_reservation_prevents_near_limit_coverage(mo
         assert not result.metrics["near_limit_coverage"]
         assert result.metrics["reason_code"] == "context_output_reservation"
         assert str(output_budget) in result.summary
-        assert "test_options.context.max_output_tokens" in result.summary
+        assert "test_options.context.max_output_tokens" in result.advice
         if output_budget == 4024:
             assert result.metrics["reduced_position_coverage"]
             assert result.metrics["correct"] == result.metrics["scored"] > 0
@@ -1693,8 +1694,8 @@ def test_recovery_verdict_and_detail_describe_answer_length_in_the_same_unit(cli
 
 
 @pytest.mark.parametrize(("engine", "expected", "absent"), [
-    ("ollama", "set OLLAMA_NUM_PARALLEL=3 or higher where Ollama runs", "OLLAMA_NUM_PARALLEL=2"),
-    (None, "raise the parallel request limit of the server (or of each replica behind a gateway) to at least 3",
+    ("ollama", "Set OLLAMA_NUM_PARALLEL=3 or higher where Ollama runs", "OLLAMA_NUM_PARALLEL=2"),
+    (None, "Raise the parallel request limit of the server (or of each replica behind a gateway) to at least 3",
      "Ollama"),
 ])
 def test_missing_concurrent_answers_uses_the_engine_aware_parallel_remedy(engine, expected, absent):
@@ -1704,7 +1705,7 @@ def test_missing_concurrent_answers_uses_the_engine_aware_parallel_remedy(engine
     result = CheckResult(id="correctness", title="Correctness", target="service", status="inconclusive",
                          summary="Answers could not be checked under concurrent load.",
                          metrics={"reason_code": "missing_concurrent_answers", "configured_concurrency": 3})
-    summary = runner._verdict_summary(result, settings, [], "", engine)
+    summary = " ".join(runner._verdict_summary(result, settings, [], "", engine))
     assert expected in summary and absent not in summary
     assert "engine's equivalent" not in summary
     assert "--simultaneous-limit 1 --default-concurrency 1" in summary
@@ -1733,7 +1734,7 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
             "short.code.v2 wrong in")
         assert "checks passed" not in result.summary
         assert "but right before it" in result.summary
-        assert "reuses state from cancelled requests" in result.summary
+        assert "reuses state from cancelled requests" in result.advice
         assert "model" not in result.summary.lower()
         sections = result.metrics["cancellation_results"]
         assert sections["followup"]["status"] == "pass"
@@ -1779,8 +1780,8 @@ def test_recovery_baseline_failure_gets_its_own_next_step(client, monkeypatch):
         result = check(report, "recovery")
         assert result.status == "fail" and result.metrics["mechanism_cause"] == "baseline_errors"
         assert result.summary.startswith("Recovery after load failed: light-load baseline requests failed")
-        assert "inspect the light-load baseline requests that failed before any sustained traffic" in result.summary
-        assert "cancel" not in result.summary.lower()
+        assert "Inspect the light-load baseline requests that failed before any sustained traffic" in result.advice
+        assert "cancel" not in shown(result).lower()
 
     run_virtual(monkeypatch, scenario())
 
@@ -1809,7 +1810,7 @@ def test_recovery_request_errors_lead_over_wrong_answers(client, monkeypatch):
         assert verdict["kind"] == "mechanism" and verdict["mechanism"]["cause"] == "sustained_errors"
         assert result.summary.startswith("Recovery after load failed: sustained traffic had more request errors "
                                          "than allowed; answers were also wrong: sustained.copy.v3")
-        assert "inspect the requests that failed during sustained traffic" in result.summary
+        assert "Inspect the requests that failed during sustained traffic" in result.advice
         assert "The model answered" not in result.summary
 
     run_virtual(monkeypatch, scenario())
@@ -1835,7 +1836,7 @@ def test_fixture_wrong_with_and_without_load_blames_the_model(client, monkeypatc
         assert result.metrics["answer_verdict"]["kind"] == "model"
         assert result.summary.startswith("Recovery worked; the model refused sustained.copy.v3 in")
         assert "and also before any sustained traffic" in result.summary
-        assert "To conclude, check the model's chat template and system prompt for sustained.copy.v3" in result.summary
+        assert "Check the model's chat template and system prompt for sustained.copy.v3" in result.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -1866,7 +1867,7 @@ def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch,
         assert verdict["kind"] == "mechanism" and verdict["mechanism"]["status"] == "inconclusive"
         assert after_parts(result.summary).startswith("Cancellation inconclusive: server stop enforcement")
         assert "answers were also wrong: short.code.v2" in result.summary
-        assert "honours the stop parameter" in result.summary
+        assert "honours the stop parameter" in result.advice
         assert "worked" not in result.summary + result.detail
 
     run_virtual(monkeypatch, scenario())
@@ -1935,8 +1936,8 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
         assert result.reasons[1:] == [rc.reason("correctness_below_limit", answer_kind="mechanism", phase="after_cancellation")]
         assert after_parts(result.summary).startswith(
             "Cancellation failed: the server kept generating a cancelled request; answers were also wrong:")
-        assert "aborts cancelled requests" in result.summary
-        assert "model" not in result.summary.lower()
+        assert "aborts cancelled requests" in result.advice
+        assert "model" not in shown(result).lower()
 
     run_virtual(monkeypatch, scenario())
 
@@ -2965,8 +2966,8 @@ def test_stale_gpu_samples_are_unavailable(monkeypatch):
         assert result.status == "inconclusive"
         assert len(result.metrics["unavailable_families"]) == 5
         assert all(sample["stale"] for snapshot in result.metrics["snapshots"] for sample in snapshot["samples"])
-        assert "GPU metrics exporter" in result.summary
-        assert "scored answers" not in result.summary and "output budget" not in result.summary
+        assert "GPU metrics exporter" in result.advice
+        assert "scored answers" not in shown(result) and "output budget" not in shown(result)
 
     run_virtual(monkeypatch, scenario())
 
@@ -3503,7 +3504,7 @@ def test_unscored_pack_explains_disabled_scoring_without_claiming_unfinished_inf
         result = check(report, "correctness")
         assert len(report.requests) == 4 and all(record.valid for record in report.requests)
         assert result.status == "inconclusive" and result.metrics["reason_code"] == "scoring_disabled"
-        assert "scoring disabled" in result.summary and "configure an answer scorer" in result.summary
+        assert "scoring disabled" in result.summary and "Configure an answer scorer" in result.advice
         assert_reasons(result, "scoring_disabled", sentence="Some request-pack cases have scoring disabled")
         assert "did not complete" not in result.summary and "raise max_requests" not in result.summary
 
@@ -3865,8 +3866,8 @@ def test_no_acceptance_limit_remedy_only_names_limits_the_check_reads(check_id, 
 
     result = CheckResult(id=check_id, target="service", title=check_id,
                          status="inconclusive", summary=summary, metrics={"reason_code": "missing_acceptance_limit"})
-    summary = runner._verdict_summary(result, config(), [], "Raise max_requests")
-    assert set(re.findall(r"limits\.([a-z_]+)", summary)) == set(options)
+    _, advice = runner._verdict_summary(result, config(), [], "Raise max_requests")
+    assert set(re.findall(r"limits\.([a-z_]+)", advice)) == set(options)
 
 
 @pytest.mark.parametrize("summary", [
@@ -3878,7 +3879,7 @@ def test_gpu_remedy_uses_gpu_check_identity_instead_of_summary_words(summary):
     from giraffe.models import CheckResult
 
     result = CheckResult(id="gpu", target="service", title="GPU", status="inconclusive", summary=summary)
-    guidance = runner._verdict_summary(result, config(), [], "Raise max_requests")
+    _, guidance = runner._verdict_summary(result, config(), [], "Raise max_requests")
     assert "GPU metrics exporter" in guidance
     assert "fresh per-device samples" in guidance
     assert "complete scored answers" not in guidance
@@ -3890,14 +3891,14 @@ def test_timing_client_delay_remedy_uses_quality_instead_of_summary_wording():
     result = CheckResult(id="generation", target="service", title="Generation", status="inconclusive",
                          summary="Timing attribution is uncertain.",
                          metrics={"reason_code": "client_delayed", "timing_quality": {"status": "client_delayed"}})
-    summary = runner._verdict_summary(result, config(), [], "Raise max_requests")
-    assert "idle load-generator" in summary
-    assert "enable streaming" not in summary
+    _, advice = runner._verdict_summary(result, config(), [], "Raise max_requests")
+    assert "idle load-generator" in advice
+    assert "enable streaming" not in advice.lower()
 
 
 @pytest.mark.parametrize("reason,remedy", [
-    ("missing_acceptance_limit", "set limits.latency_ms"),
-    ("insufficient_timing_samples", "set samples (or --samples)"),
+    ("missing_acceptance_limit", "Set limits.latency_ms"),
+    ("insufficient_timing_samples", "Set samples (or --samples)"),
 ])
 def test_timing_remedy_uses_reason_code_with_reworded_summary(reason, remedy):
     from giraffe.models import CheckResult
@@ -3905,7 +3906,7 @@ def test_timing_remedy_uses_reason_code_with_reworded_summary(reason, remedy):
     result = CheckResult(id="generation", target="service", title="Generation", status="inconclusive",
                          summary="Streaming evidence is inconclusive.", metrics={"reason_code": reason,
                                   "timing_quality": {"status": "client_delayed"}})
-    assert remedy in runner._verdict_summary(result, config(), [], "Raise max_requests")
+    assert remedy in runner._verdict_summary(result, config(), [], "Raise max_requests")[1]
 
 
 def test_disconnected_sustained_endpoint_aborts_and_keeps_partial_evidence(client, monkeypatch):
@@ -4654,10 +4655,10 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(monkeypatch)
         assert result.status == "inconclusive"
         assert load_group(value)["scored"] == 0 and load_group(value)["valid"] > 0
         assert "request budget" in result.summary.lower()
-        assert "--max-requests" in result.summary
-        assert "max_first_answer_ms" in result.summary and "max_completion_ms" in result.summary
-        assert "unscored" in result.summary
-        assert len(result.summary.split(". ")) <= 2
+        assert "--max-requests" in result.advice
+        assert "max_first_answer_ms" in result.advice and "max_completion_ms" in result.advice
+        assert "unscored" in result.advice
+        assert len(shown(result).split(". ")) <= 2
         assert load_group(value)["unscored"] > 0
         assert result.metrics["points"][0]["reason_code"] == "budget_limited"
 
@@ -4859,8 +4860,8 @@ def test_capped_replies_decide_verdict_counts_and_remedy(client, monkeypatch, re
     assert (result.metrics["scored"], result.metrics["correct"]) == counts
     assert (f" {sentence} {NOT_JUDGED}." in result.summary) if sentence else NOT_JUDGED not in result.summary
     assert "more not scored" not in result.summary
-    assert (REPEATED_STEP in result.summary) == looped
-    assert ("raise max_output_tokens" in result.summary) == raise_cap
+    assert (REPEATED_STEP in result.advice.lower()) == looped
+    assert ("raise max_output_tokens" in result.advice.lower()) == raise_cap
     if replies[0] == capped(LOOP):
         assert "repeated text until the output cap in " in result.summary
 
@@ -4881,8 +4882,8 @@ def test_context_recall_uses_the_same_rule(client, monkeypatch, replies, status,
     _, result = run_replies(client, monkeypatch, replies, "context", context_limit=4096)
     assert result.status == status, result.summary
     assert (sentence in result.summary) if sentence else NOT_JUDGED not in result.summary
-    assert (REPEATED_STEP in result.summary) == looped
-    assert ("max_output_tokens" in result.summary) != looped
+    assert (REPEATED_STEP in result.advice.lower()) == looped
+    assert ("max_output_tokens" in result.advice) != looped
 
 
 def test_context_counts_a_cut_off_reply_once(client, monkeypatch):
@@ -4906,8 +4907,8 @@ def test_repeated_text_does_not_replace_a_serving_or_timing_remedy(client, monke
     replies = [capped(LOOP) | (failure if check_id == "first_output" else {}), capped(LOOP) | failure] * 6
     report, result = run_replies(client, monkeypatch, replies, check_id, limits=Limits(min_samples=2, first_output_ms=100))
     assert any(r.score_code == "repeated_text" for r in report.requests if r.id in result.evidence_ids)
-    assert result.status == "fail" and remedy in result.summary, result.summary
-    assert REPEATED_STEP not in result.summary
+    assert result.status == "fail" and remedy in result.advice, result.advice
+    assert REPEATED_STEP not in result.advice.lower()
 
 
 @pytest.mark.parametrize("role,codes,remedy", [
@@ -4922,8 +4923,8 @@ def test_repeated_text_remedy_needs_answers_to_be_the_cause(client, monkeypatch,
     report, _ = run_replies(client, monkeypatch, [capped(LOOP)] * 6)
     result = CheckResult(id="correctness", title="Correctness", target="service", status="fail", summary="0 of 6.",
                          metrics={"answer_misses": [{}], "concurrency_role": role}, reasons=[rc.reason(code) for code in codes])
-    summary = runner._verdict_summary(result, config(checks=["correctness"]), report.requests, "")
-    assert remedy in summary and (REPEATED_STEP in summary) == (role == "excluded")
+    advice = runner._verdict_summary(result, config(checks=["correctness"]), report.requests, "")[1].lower()
+    assert remedy in advice and (REPEATED_STEP in advice) == (role == "excluded")
 
 
 def test_retention_none_keeps_the_score_code(client, monkeypatch):

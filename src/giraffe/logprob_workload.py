@@ -180,7 +180,6 @@ def assess_logprobs(records, settings, *, min_samples=2):
     width = corpus_width(settings)
     conditions = []
     fail_causes = set()
-    coverage_gaps = {}
     prefix_cache = {}
     measured = [r for r in records if r.workload.get('phase') == 'measured']
     def usable(r):
@@ -213,19 +212,19 @@ def assess_logprobs(records, settings, *, min_samples=2):
                         and comparison['compared_positions'] >= MIN_COMPARED_POSITIONS)
             status, causes = comparison_verdict(comparison, options, complete)
             fail_causes.update(causes)
-            reasons = []
+            reasons, codes = [], []
             truncated = sorted({r.requested_max_tokens for r in cohort if r.finish_reason == 'length'})
             if truncated:
-                coverage_gaps["output_budget_exhausted"] = None
+                codes.append("output_budget_exhausted")
                 reasons.append(f"The output budget ({', '.join(map(str, truncated))} tokens) was exhausted before the complete logprob passage; raise max_output_tokens.")
             if level > 1 and len(available) < min_samples:
                 streamed = any(r.stream for r in samples)
-                if samples:
-                    coverage_gaps["overlap_not_evidenced" if streamed else "streaming_off"] = None
+                codes.append("no_samples_sent" if not samples else
+                             "overlap_not_evidenced" if streamed else "streaming_off")
                 reasons.append('Requested concurrency was not evidenced by overlapping server output.'
                                if streamed else NEEDS_STREAM)
             if comparison['compared_positions'] < MIN_COMPARED_POSITIONS:
-                coverage_gaps["too_few_positions"] = None
+                codes.append("too_few_positions")
                 reasons.append(f"Fewer than {MIN_COMPARED_POSITIONS} token positions were compared.")
                 status = 'inconclusive' if status in {'pass', 'diagnostic'} else status
             if options.support == 'required' and any(r.logprob_evidence and
@@ -233,7 +232,7 @@ def assess_logprobs(records, settings, *, min_samples=2):
                 status = 'fail'
                 fail_causes.add(LOGPROBS_MISSING)
             conditions.append({'shape': shape, 'level': level, 'status': status, 'coverage_complete': complete,
-                'coverage_reasons': reasons,
+                'coverage_reasons': reasons, 'coverage_codes': codes,
                 'planned_requests': planned, 'issued_requests': len(samples),
                 'completed_requests': sum(r.status == 'completed' and r.valid for r in samples),
                 'missing_requests': max(0, planned - len(samples)), 'usable_samples': len(available),
@@ -262,6 +261,7 @@ def assess_logprobs(records, settings, *, min_samples=2):
     statuses = [item['status'] for item in conditions + cross_conditions]
     status = 'fail' if 'fail' in statuses else 'inconclusive' if 'inconclusive' in statuses else 'pass' if options.strict else 'diagnostic'
     deltas = [c['max_absolute_delta'] for c in cross_conditions if c['max_absolute_delta'] is not None]
+    coverage_gaps = dict.fromkeys(code for item in conditions for code in item['coverage_codes'] if code != "no_samples_sent")
     reason = None
     if status == "fail":
         reason = rc.reason("logprob_consistency_failed",

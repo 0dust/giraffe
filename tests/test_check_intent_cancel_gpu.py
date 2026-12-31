@@ -14,6 +14,7 @@ from giraffe.backend_cancellation import backend_summary, evaluate, exercise, se
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, Target
 from giraffe.ollama_cancellation import evaluate_slot_reuse
+from tests.check_text import shown
 from tests.test_backend_cancellation import admissions, control
 from tests.test_gpu_reliability import snapshot
 from tests.test_runner import FakeClient, check, config, stop_verified
@@ -114,7 +115,7 @@ async def test_client_deadline_is_only_a_self_test(client, monkeypatch):
     result = check(await runner.run_suite(config(checks=["cancellation"])), "cancellation")
     assert result.status == "pass"
     assert not result.metrics["client_deadline_self_test"]["timed_out"]
-    assert "deadline" not in result.summary.lower()
+    assert "deadline" not in shown(result).lower()
 
 
 async def test_deadline_self_test_score_cannot_fail_endpoint(client, monkeypatch):

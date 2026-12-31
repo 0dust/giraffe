@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from . import states
 from .analysis_wire import validate_experiment_side
+from .check_verdicts import with_advice
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .evidence import _has_non_finite
@@ -381,7 +382,7 @@ def _comparison(a, b, target, point_id):
     load = entry.get("load_test") or {}
     point = next((row for row in load.get("points", [])
                   if all((row.get(side) or {}).get("id") == point_id for side in ("baseline", "current"))), None)
-    baseline = {"status": entry["status"], "reason": entry["summary"], "point": point}
+    baseline = {"status": entry["status"], "reason": with_advice(entry["summary"], entry.get("advice")), "point": point}
     warnings = []
     if point is None:
         reasons = list(entry["reasons"]) or ["The selected Load point did not match in the baseline comparison."]

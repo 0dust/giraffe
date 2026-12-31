@@ -177,14 +177,6 @@ def refresh_saved_pack_labels(report):
                 if phrase in phrases:
                     text = pack_verdict_text(pack, phrases[phrase]) + observed_pack_traffic(pack)
                     original = text + (" " + rest if stop else "")
-                if field == "summary":
-                    original = original.replace(
-                        ". To conclude, finish quiet and loaded scoring for every request-pack case and inspect any AI judge errors or unfinished answers;",
-                        ". To conclude, finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers;",
-                    ).replace(
-                        ". To conclude, configure an answer scorer for each unscored request-pack case, then complete its quiet and loaded passes;",
-                        ". To conclude, configure an answer scorer for each unscored request-pack case, then complete both passes;",
-                    )
                 setattr(check, field, original)
 
         targets = report.observations.get("targets")

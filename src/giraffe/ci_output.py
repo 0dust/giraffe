@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from . import states
+from .check_verdicts import with_advice
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .reporting import load_level_sentences
@@ -33,7 +34,7 @@ def write_junit(report: RunReport, path: Path) -> None:
     load_levels = {target.get("target"): "\n".join(load_level_sentences(target))
                    for target in (report.baseline or {}).get("targets", [])}
     rows += [CheckLine(check.target, states.CHECK_ID_BASELINE, check_name(check), check.status,
-                       " ".join(check.summary.split()), len(rows) + index, detail=load_levels.get(check.target, ""))
+                       " ".join(with_advice(check.summary, check.advice).split()), len(rows) + index, detail=load_levels.get(check.target, ""))
              for index, check in enumerate(check for check in report.checks if check.id == states.CHECK_ID_BASELINE)]
 
     def counts(selected):

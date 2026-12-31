@@ -626,8 +626,8 @@ def test_short_baseline_summary_names_sample_gate_for_both_runs():
     result = compare_baseline(make_report(count=1), make_report("baseline", count=1))
     check = baseline_check(result)
     assert check.status == "inconclusive"
-    assert "at least 5 measured samples per metric" in check.summary
-    assert "both the current and baseline runs" in check.summary
+    assert "at least 5 measured samples per metric" in check.advice
+    assert "both the current and baseline runs" in check.advice
 
 
 def test_dead_endpoint_headline_and_bounded_html_keep_complete_json(tmp_path):
@@ -1111,7 +1111,7 @@ def test_lost_timing_or_correctness_measurements_prevent_a_passing_comparison():
     result = compare_baseline(current, previous)
     assert baseline_check(result).status == "inconclusive"
     assert "correctness" in baseline_check(result).summary
-    assert "at least 5 measured samples" in baseline_check(result).summary
+    assert "at least 5 measured samples" in baseline_check(result).advice
 
 
 def test_noise_is_inconclusive_when_it_crosses_material_threshold():

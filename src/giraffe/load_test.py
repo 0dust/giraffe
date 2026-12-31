@@ -2681,7 +2681,7 @@ def _join_remedies(remedies):
 
 
 def _result_text(run, target, points, status, settings, *, point_reason_params=None):
-    """Return the summary, finding, detail, and ordered verdict reasons for the load check.
+    """Return the finding, its next step, detail, and ordered verdict reasons for the load check.
 
     The visible verdict is two sentences: the failing count with the leading cause,
     then that cause's next step. Each cause once, with the failing conditions it explains
@@ -2690,7 +2690,7 @@ def _result_text(run, target, points, status, settings, *, point_reason_params=N
     """
     if status == "pass":
         text = f"{len(points)} of {len(points)} load conditions passed."
-        return text, text, None, []
+        return text, None, None, []
     failing = [point for point in points if point["status"] != "pass"]
     counts = Counter(point["status"] for point in failing)
     labels = {"fail": "fail", "blocked": "blocked", "inconclusive": "unfinished"}
@@ -2709,7 +2709,7 @@ def _result_text(run, target, points, status, settings, *, point_reason_params=N
     if len(groups) == 1 and groups[0]["code"] == "internal_error":
         text = f"{head}: {groups[0]['cause']}"
         reasons = [rc.reason("internal_error")] if point_reason_params is not None else []
-        return text, text, None, reasons
+        return text, None, None, reasons
     # A queueing server leads only for conditions it left unfinished; a condition that failed a
     # criterion (correctness, errors) is led by that criterion, and the queueing stays a detail.
     # Only conditions that decided the verdict can lead. Other causes stay in Details.
@@ -2735,7 +2735,7 @@ def _result_text(run, target, points, status, settings, *, point_reason_params=N
             additions.append("configure scorers for unscored answers")
         if additions:
             remedy = (remedy.rstrip(".") + "; " if remedy else "") + " and ".join(additions) + "."
-    summary = finding + (" " + remedy if remedy else "")
+    advice = remedy[:1].upper() + remedy[1:] if remedy else None
     # One line per cause (stated once), each failing condition it explains listed under it, even when one
     # cause explains them all: the finding only counts them. A condition with several causes appears under each.
     lines, reasons = [], []
@@ -2753,12 +2753,7 @@ def _result_text(run, target, points, status, settings, *, point_reason_params=N
     others = _join_remedies(g["remedy"] for g in groups if g["remedy"] and g["remedy"] != leading["remedy"])
     if others:
         detail += "\nOther next steps: " + others
-    return summary, finding, detail, reasons
-
-
-def _result_summary(run, target, points, status, settings, *, include_remedy=True):
-    summary, finding, _, _ = _result_text(run, target, points, status, settings)
-    return summary if include_remedy else finding
+    return finding, advice, detail, reasons
 
 
 def _accepted_label(pattern):
@@ -2869,7 +2864,7 @@ def _workload_summary(run, target, points, settings, accepted):
         "id": kind,
         "title": workload_title(kind, points[0].get("interference_mode")),
         "status": status,
-        "reason": _result_text(run, target, points, status, settings)[1],
+        "reason": _result_text(run, target, points, status, settings)[0],
         "key_results": (_interference_key_results(points, settings) if kind == "interference"
                         else _accepted_key_results(points, accepted) + _burst_key_results(points)),
     }
@@ -2942,12 +2937,16 @@ def result(run, target):
             summary = workloads[kind] if workload_points[kind][-1] is point else None
             publish_point(run, target, point, summary)
     status = aggregate([p["status"] for p in points])
-    summary, finding, detail, reasons = _result_text(
+    finding, advice, detail, reasons = _result_text(
         run, target, points, status, settings, point_reason_params=point_reason_params,
     )
-    for point in points:
-        if point.get("window_extension_note"):
-            summary += " " + point["window_extension_note"]
+    summary = finding
+    notes = [point["window_extension_note"] for point in points if point.get("window_extension_note")]
+    if detail is not None:
+        # The visible verdict is the finding and its next step, so window notes go behind them.
+        detail = "\n".join([detail, *notes])
+    else:
+        summary = " ".join([finding, *notes])
     deciding = [p for p in points if p["status"] == status]
     observation["reason_code"] = Counter(p.get("reason_code") for p in deciding).most_common(1)[0][0] if deciding else None
     return CheckResult(
@@ -2957,6 +2956,7 @@ def result(run, target):
         status=status,
         required=True,
         summary=summary,
+        advice=advice,
         finding_summary=finding,
         detail=detail,
         remediation=_result_remediation(run, points, status),

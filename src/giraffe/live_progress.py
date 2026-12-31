@@ -16,6 +16,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import clock, states
+from .check_verdicts import with_advice
 from .conditions import condition_for, request_result_text, request_status
 from .display_format import elapsed, number
 from .message_content import content_text, image_count, images_label
@@ -348,7 +349,7 @@ class LiveProgress:
             check = next(iter(failed.values()), None)
         if check is None:
             return
-        detail = check.summary
+        detail = with_advice(check.summary, check.advice)
         if (self.config.retention == "none" or self.config.custom_fixtures
                 or self.config.request_source == "request_pack"):
             detail = check.finding_summary or check.title

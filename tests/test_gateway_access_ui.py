@@ -177,7 +177,7 @@ def test_expected_denial_is_not_appended_as_a_policy_failure():
         scenario='gateway_access', check_ids=['gateway_access'], started_at='2026-11-06T00:00:00Z',
         status='failed', http_status=401, error='HTTP 401')
     summary = _verdict_summary(check, config(), [record], '')
-    assert summary == check.summary
+    assert summary == (check.summary, None)
 
 
 def test_gateway_access_phase_fallback_matches_canonical_label():

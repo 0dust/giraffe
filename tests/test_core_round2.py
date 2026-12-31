@@ -130,7 +130,7 @@ def test_context_reduced_position_coverage_cannot_pass():
     result = next(c for c in runner._checks(run, configured.targets[0]) if c.id == 'context')
     assert result.status == 'inconclusive'
     assert result.summary.startswith('reduced fact-position coverage (context_limit too small)')
-    assert "currently 128" in result.summary and "rerun all fact positions" in result.summary
+    assert "currently 128" in result.advice and "rerun all fact positions" in result.advice
     assert result.metrics['reduced_position_coverage']
 
 

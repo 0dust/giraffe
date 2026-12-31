@@ -31,6 +31,7 @@ from .backend_cancellation import server_stop_blocker
 from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
+from .check_verdicts import with_advice
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .fixtures import _MIN_REPEATED_CHARS, _response_warnings, custom_fixture_checks_active, final_answer
@@ -3551,7 +3552,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 "current_outcomes": current_users, "baseline_outcomes": old_users,
                 "qualification": current_policy.get("qualification"), "threshold": 0,
                 "worsening": 100 if status == "fail" else 0,
-                "reason": current_check.summary if compatible else
+                "reason": with_advice(current_check.summary, current_check.advice) if compatible else
                           "Policy identities, outcomes, settings, source, summary version or qualified passing baseline do not match.",
                 "evidence_ids": [request_id for user in current_users for request_id in user["request_ids"]]})
         slot_changes = _scheduled_user_slot_changes(report, baseline, name)
@@ -4053,11 +4054,13 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             summary += " " + load_tests["reason"]
         if excluded:
             summary += f" {excluded} metric(s) not comparable (low samples, undefined values or uncertain attribution); see comparison details."
+        advice = None
         if (status == "inconclusive" and not identity_reasons
                 and set(missing_checks) - {"gateway_access", "gateway_attribution"}):
-            summary += (f" To conclude, collect at least {minimum} measured samples per metric in both the current and baseline runs,"
-                        " using the same workload and settings; rerun longer if variation remains uncertain.")
-        entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
+            advice = (f"Collect at least {minimum} measured samples per metric in both the current and baseline runs,"
+                      " using the same workload and settings; rerun longer if variation remains uncertain.")
+        entry = {"target": name, "status": status, "summary": summary,
+                 **({"advice": advice} if advice else {}), "reasons": verdict_reasons,
                  "load_exclusions": load_exclusions,
                  "observed_outputs": observed_outputs,
                  "reason_details": verdict_details,
@@ -4119,7 +4122,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         comparison["targets"].append(entry)
         result.checks.append(CheckResult(
             id="baseline", target=name, title="Baseline comparison", required=True,
-            status=status, summary=summary,
+            status=status, summary=summary, advice=advice,
             metrics={"compared_metrics": len(primary), "excluded_metrics": excluded,
                      "regressions": len(failures) + len(load_failures),
                      "baseline_run_id": baseline.run_id},
@@ -4754,8 +4757,9 @@ def _comparison_blockers(targets: list[dict]) -> str:
             reason = next((item["text"] for item in target.get("reason_details", [])
                            if item.get("key") == "url" and item.get("text") in reasons), reasons[0])
         else:
-            reason = target.get("summary") or next((row["reason"] for row in target.get("comparisons", [])
-                                                    if row.get("status") == "inconclusive" and row.get("reason")), None)
+            reason = with_advice(target.get("summary") or "", target.get("advice")) or next(
+                (row["reason"] for row in target.get("comparisons", [])
+                 if row.get("status") == "inconclusive" and row.get("reason")), None)
         if reason:
             blockers.append(f"{target['target']}: {reason}" if len(targets) > 1 and target.get("target") else reason)
     return " ".join(dict.fromkeys(blockers))
@@ -5285,13 +5289,16 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
         except OSError:
             pass
     message = prefix + "a summary was saved."
+
+    def bounded(text):
+        return text if len(text) <= MAX_FAILURE_SUMMARY_CHARS else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]"
+
     summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
                "started_at": report.started_at, "finished_at": report.finished_at,
                "request_counts": report.observations.get("request_counts"), "summary_saved": True, "error": message,
                "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
-                           "status": check.status, "summary": (
-                               text if len(text := _without_answer_excerpts(check.summary)) <= MAX_FAILURE_SUMMARY_CHARS
-                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]"),
+                           "status": check.status, "summary": bounded(_without_answer_excerpts(check.summary)),
+                           **({"advice": bounded(check.advice)} if check.advice else {}),
                            **({"reasons": [item.model_dump(mode="json") for item in check.reasons]}
                               if check.reasons else {})}
                           for check in report.checks]}

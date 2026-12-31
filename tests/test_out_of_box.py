@@ -8,6 +8,7 @@ import pytest
 from giraffe import runner
 from giraffe.models import DEFAULT_CHECKS, RunConfig, Target
 from giraffe.web import _bootstrap_config
+from tests.check_text import shown
 from tests.test_check_intent_round2_core import record
 
 
@@ -41,8 +42,8 @@ def test_user_stop_summary_has_counts_and_no_budget_advice():
     assert result.status == "inconclusive"
     assert result.summary == "Stopped by you after 2 of 6 planned requests."
     assert result.summary.endswith(" planned requests.")
-    assert "budget" not in result.summary.lower()
-    assert "To conclude" not in result.summary
+    assert "budget" not in shown(result).lower()
+    assert result.advice is None
 
 
 def test_explicitly_unset_first_output_limit_names_flag_and_key():
@@ -51,8 +52,8 @@ def test_explicitly_unset_first_output_limit_names_flag_and_key():
     run.records = [record(str(i), check_ids=["first_output"]) for i in range(5)]
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "first_output")
     assert result.status == "inconclusive"
-    assert "--first-output-ms" in result.summary
-    assert "limits.first_output_ms" in result.summary
+    assert "--first-output-ms" in result.advice
+    assert "limits.first_output_ms" in result.advice
 
 
 def test_first_output_default_uses_p95_not_a_single_outlier():
@@ -115,11 +116,10 @@ def test_budget_and_deadline_keep_specific_remedies(reason, flag):
     run.records = [record(check_ids=["serving"])]
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "serving")
     assert result.status == "inconclusive"
-    assert flag in result.summary
-    assert "Stopped by you" not in result.summary
-    assert "To conclude, Raise" not in result.summary
+    assert flag in result.advice
+    assert "Stopped by you" not in shown(result)
     if flag == "--max-requests":
-        assert "to at least 6" in result.summary
+        assert "to at least 6" in result.advice
 
 
 @pytest.mark.parametrize("budget", [200, None])
@@ -132,7 +132,7 @@ def test_user_stop_of_duration_workload_uses_request_budget_when_set(budget):
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "recovery")
     assert result.summary == ("Stopped by you after 12 of 200 planned requests." if budget else
         "Stopped by you after 12 requests. This duration-based workload has no fixed request count.")
-    assert "--max-requests" not in result.summary and "--max-duration" not in result.summary
+    assert "--max-requests" not in shown(result) and "--max-duration" not in shown(result)
 
 
 @pytest.mark.parametrize('options', [{}, {'limits': {'stream_gap_ms': None}},
@@ -174,7 +174,7 @@ def test_fully_scored_serial_answers_conclude_only_when_parallelism_inherited(ch
         assert result.metrics['concurrency_evidence'].startswith('not observed')
         # The untested concurrency is a separate caveat, never part of the pass/fail sentence.
         assert f'{6 if all_correct else 5} of 6 answers correct' in result.summary
-        assert 'concurren' not in result.summary.lower() and 'overlap' not in result.summary
+        assert 'concurren' not in shown(result).lower() and 'overlap' not in shown(result)
         assert result.caveat['label'] == 'Concurrency not tested'
         assert result.caveat['next_step'] == 'Enable streaming (stream: true, omit --no-stream) and rerun.'
 
@@ -227,7 +227,7 @@ def test_user_stop_replaces_sample_advice_only_for_unfinished_timing(check_id, u
     if unfinished:
         from giraffe.planning import request_plan
         assert result.summary == f"Stopped by you after 2 of {request_plan(config)['planned_total']} planned requests."
-        assert 'samples' not in result.summary and '--max-' not in result.summary
+        assert 'samples' not in shown(result) and '--max-' not in shown(result)
     else:
         assert result.metrics['reason_code'] == 'insufficient_timing_samples'
         assert 'samples' in result.summary and 'Stopped by you' not in result.summary

@@ -1,20 +1,23 @@
 """Reason formatting preserves sentences and upcoming backend copy."""
+import pytest
+
 from tests.test_ux_results import run_render_checks
 
 
-def test_removed_prefix_and_split_sentences_start_with_capitals():
+@pytest.mark.realtime(reason="renders the finding card in a Node subprocess")
+def test_split_sentences_start_with_capitals():
     run_render_checks(r"""
 const reason="Timing observed; no acceptance limit configured. set limits.first_output_ms to your service's acceptance target and rerun.";
 const expected="Timing observed; no acceptance limit configured. Set limits.first_output_ms to your service's acceptance target and rerun.";
-for(const input of [reason,reason.replace('. set ','. To conclude, set ')]){
- assert.equal(shortReason(input).summary,expected);
- const html=detail(report([check('first_output','inconclusive',{summary:input})],{overall:'inconclusive',observations:{summary:input}}));
+assert.equal(shortReason(reason).summary,expected);
+{
+ const html=detail(report([check('first_output','inconclusive',{summary:reason})],{overall:'inconclusive',observations:{summary:reason}}));
  assert(html.includes('<p class="result-guidance">'+escape(expected)+'</p>'));
  assert(html.includes('<p class="finding-check-reason">'+escape(expected)+'</p>'));
- assert.doesNotMatch(html,/\. set limits|To conclude,/);
+ assert.doesNotMatch(html,/\. set limits/);
 }
-assert.equal(shortReason('To conclude, set a target. Keep this sentence. collect more samples.').summary,'Set a target. Keep this sentence.');
-assert.equal(shortReason('First. Second. To conclude, collect more samples. then rerun.').rest,'Collect more samples. Then rerun.');
+assert.equal(shortReason('set a target. Keep this sentence. collect more samples.').summary,'Set a target. Keep this sentence.');
+assert.equal(shortReason('First. Second. collect more samples. then rerun.').rest,'Collect more samples. Then rerun.');
 assert.equal(shortReason('First. Second. “collect more samples.”').rest,'“Collect more samples.”');
 """)
 

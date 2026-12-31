@@ -169,6 +169,7 @@ def api_report(report: RunReport) -> dict:
     for check in result["checks"]:
         if check["id"] == "prefill" and check["target"] in prefill:
             check["metrics"]["prefill"], check["summary"] = prefill[check["target"]]
+            check.pop("advice", None)  # the per-length text replaces the whole verdict line
     targets = result["observations"].get("targets")
     if isinstance(targets, dict):
         for observation in targets.values():

@@ -83,10 +83,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "8"
+CURRENT_SCHEMA = "9"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7", "8"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -3252,8 +3252,11 @@ class CheckResult(PersistedModel):
     title: str
     status: Status
     required: bool = True
+    # What was found. Readers that show the next step join ``advice`` with check_verdicts.with_advice.
     summary: str
-    # UI findings and actions are separate from CLI guidance retained in summary.
+    # What to do next, as complete sentences; None when nothing is suggested.
+    advice: str | None = None
+    # The finding before observed evidence and notes were added to summary; saved rechecks verify it.
     finding_summary: str | None = None
     remediation: dict[str, Any] | None = None
     # A limitation of a pass/fail verdict, kept out of the verdict sentence: {label, text, next_step}.
@@ -3268,7 +3271,7 @@ class CheckResult(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_finding_metadata(self, handler):
         value = handler(self)
-        for name in ("finding_summary", "remediation", "caveat", "detail"):
+        for name in ("advice", "finding_summary", "remediation", "caveat", "detail"):
             if getattr(self, name) is None:
                 value.pop(name, None)
         if not self.reasons:

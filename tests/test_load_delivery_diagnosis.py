@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 import tests.test_concurrent_load as base
+from giraffe.check_verdicts import with_advice
 from giraffe import load_test
 from giraffe.models import RequestRecord, RunConfig
 from giraffe.runner import _Run
+from tests.check_text import shown
 from tests.test_concurrent_load import configuration, perform, run_load_virtual
 
 
@@ -91,21 +93,21 @@ def test_serialising_server_is_diagnosed_with_queue_evidence(monkeypatch):
     assert four["reason"].startswith("The endpoint did not run requests in parallel: Giraffe kept up to 4 requests open at once, "
                                   "but no two streamed answers overlapped")
     # Engine unknown: neutral subject, no claim about which layer limits it.
-    assert check.summary == (
+    assert shown(check) == (
         "1 of 2 load conditions unfinished: the endpoint did not run requests in parallel, so 4 concurrent was "
         "never reached (Giraffe cannot tell whether a gateway or the server limits it). Raise the parallel request "
         "limit of the server (or of each replica behind a gateway) to at least 4, then rerun.")
     assert check.detail == ("The endpoint did not run requests in parallel, so 4 concurrent was never reached "
                             "(Giraffe cannot tell whether a gateway or the server limits it):\n"
                             "- Short input / short output · 4 concurrent")
-    assert "Ollama" not in check.summary and "Lengthen" not in check.summary
+    assert "Ollama" not in shown(check) and "Lengthen" not in shown(check)
 
 
 def test_detected_ollama_gets_ollama_setting(monkeypatch):
     check = _run(monkeypatch, _levels(), QueueServer(slots=1, fingerprint="fp_ollama"))
     assert "Ollama did not run requests in parallel, so 4 concurrent was never reached." in check.summary
-    assert "Giraffe cannot tell" not in check.summary
-    assert "Set OLLAMA_NUM_PARALLEL=4 or higher where Ollama runs" in check.summary
+    assert "Giraffe cannot tell" not in shown(check)
+    assert "Set OLLAMA_NUM_PARALLEL=4 or higher where Ollama runs" in check.advice
 
 
 def test_two_slot_server_is_server_limited(monkeypatch):
@@ -113,7 +115,7 @@ def test_two_slot_server_is_server_limited(monkeypatch):
     four = _concurrent(check, 4)
     assert four["delivery_cause"] == "server_limited" and four["server_evidenced_concurrency"] == 2
     assert "the endpoint ran at most 2 requests at once" in check.summary
-    assert "or lower load_test.patterns.concurrent.levels to 2" in check.summary
+    assert "or lower load_test.patterns.concurrent.levels to 2" in check.advice
 
 
 def test_overlapping_server_is_not_diagnosed(monkeypatch):
@@ -121,7 +123,7 @@ def test_overlapping_server_is_not_diagnosed(monkeypatch):
     four = _concurrent(check, 4)
     assert four["load_qualified"] and four["server_evidenced_concurrency"] == 4
     assert four["delivery_cause"] is None
-    assert "one at a time" not in check.summary and "OLLAMA_NUM_PARALLEL" not in check.summary
+    assert "one at a time" not in shown(check) and "OLLAMA_NUM_PARALLEL" not in shown(check)
 
 
 def test_single_chunk_answers_are_not_called_serialised(monkeypatch):
@@ -129,16 +131,16 @@ def test_single_chunk_answers_are_not_called_serialised(monkeypatch):
     check = _run(monkeypatch, _levels(), QueueServer(slots=1, chunks=1))
     four = _concurrent(check, 4)
     assert four["delivery_cause"] == "few_streams"
-    assert "one at a time" not in check.summary
+    assert "one at a time" not in shown(check)
     assert "cause unknown, too few multi-chunk streamed answers" in check.summary
-    assert "did not run requests in parallel" not in check.summary + (check.detail or "")
+    assert "did not run requests in parallel" not in shown(check) + (check.detail or "")
 
 
 def test_no_one_concurrent_baseline_means_unknown_cause(monkeypatch):
     check = _run(monkeypatch, _levels(4), QueueServer(slots=1))
     assert _concurrent(check, 4)["delivery_cause"] == "no_baseline"
-    assert "one at a time" not in check.summary
-    assert "Add 1 to load_test.patterns.concurrent.levels" in check.summary
+    assert "one at a time" not in shown(check)
+    assert "Add 1 to load_test.patterns.concurrent.levels" in check.advice
 
 
 def test_rate_patterns_never_get_a_concurrency_diagnosis(monkeypatch):
@@ -147,7 +149,7 @@ def test_rate_patterns_never_get_a_concurrency_diagnosis(monkeypatch):
     check = _run(monkeypatch, config, QueueServer(slots=1))
     assert all(p["pattern"] == "constant" for p in check.metrics["points"])
     assert all(p.get("delivery_cause") is None for p in check.metrics["points"])
-    assert "one at a time" not in check.summary and "at most" not in check.summary
+    assert "one at a time" not in shown(check) and "at most" not in shown(check)
 
 
 QUEUED = {"multi_chunk_streams": 8, "required_streams": 8, "first_answer_p50_ms": 300,
@@ -257,7 +259,7 @@ def _mixed_points():
 def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     # Before (live): "2 of 12 load conditions fail: response timing limit exceeded."
     run, config, points = _mixed_points()
-    summary, finding, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, finding, detail = _summary(run, config, points)
     assert summary == (
         "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (1 of 3): response timing limit "
         "exceeded. Reduce the offered load or adjust load_test.pass_criteria to the required service target.")
@@ -288,7 +290,7 @@ def test_failed_criterion_leads_over_queueing_it_did_not_cause():
     for point in points:
         if not point["id"].endswith("short_long_concurrent_c4"):
             point.update(status="pass", reason_code="criteria_met")
-    summary, _, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, detail = _summary(run, config, points)
     assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): the model answered wrong under load; it "
                        "was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail.split("\n", 2)[2]
@@ -299,7 +301,7 @@ def test_visible_card_text_is_the_two_sentence_verdict():
     import subprocess
     from pathlib import Path
     run, config, points = _mixed_points()
-    summary, _, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, _ = _summary(run, config, points)
     module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
     script = f"import {{shortReason}} from {json.dumps(module)}; console.log(JSON.stringify(shortReason({json.dumps(summary)})))"
     shown = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True,
@@ -312,7 +314,7 @@ def test_terminal_shows_detail_only_with_verbose():
     from giraffe.summary_model import CheckLine
     from giraffe import terminal_summary
     run, config, points = _mixed_points()
-    summary, _, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, detail = _summary(run, config, points)
     line = CheckLine("local", "load", "Load test", "fail", summary, 0, detail=detail)
     import io
     term = terminal_summary.Terminal(io.StringIO(), {"NO_COLOR": "1"})
@@ -351,7 +353,7 @@ def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
     run, config, points = _mixed_points()
     by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
     by_id["long_short_constant_r2"].update(status="fail", reason_code="correctness")
-    summary, _, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    summary, _, detail = _summary(run, config, points)
     assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the model "
                        "answered wrong under load; it was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail
@@ -398,7 +400,8 @@ def _clean_points():
 
 
 def _summary(run, config, points):
-    return load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
+    finding, advice, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
+    return with_advice(finding, advice), finding, detail
 
 
 COMPARE_REMEDY = "Compare a failing request at 4 concurrent with the same prompt at 1 concurrent, then rerun."

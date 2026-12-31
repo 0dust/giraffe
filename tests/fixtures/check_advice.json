@@ -1,0 +1,783 @@
+[
+ {
+  "summary": "No applicable requests completed within the run budget.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "No applicable requests completed within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "No applicable requests completed within the run budget.",
+  "advice": "Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "No applicable requests completed within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "No applicable requests completed within the run budget.",
+  "advice": "Raise max_requests (or --max-requests).",
+  "status": "inconclusive",
+  "finding_summary": "No applicable requests completed within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "No applicable requests completed within the run budget.",
+  "advice": null,
+  "status": "inconclusive",
+  "finding_summary": "No applicable requests completed within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "No applicable requests completed within the run budget.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "No applicable requests completed within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "correctness",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "No applicable requests completed within the run budget.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "No applicable requests completed within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "cancellation",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "access",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "first_output",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "generation",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "correctness",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "json",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "recovery",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "cancellation",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "This check was unfinished when a run budget or stop condition was reached.",
+  "remediation": {
+   "action": "review_check",
+   "check": "cancellation",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "The run ended before all planned follow-ups after client cancellation completed.",
+  "advice": "Enable streaming and completion token usage, verify server stop and cancellation support, then rerun the control and follow-up probes.",
+  "status": "inconclusive",
+  "finding_summary": "The run ended before all planned follow-ups after client cancellation completed.",
+  "remediation": {
+   "action": "review_check",
+   "check": "cancellation",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "Client disconnect or follow-up inference could not be exercised.",
+  "advice": "Enable streaming and completion token usage, verify server stop and cancellation support, then rerun the control and follow-up probes.",
+  "status": "inconclusive",
+  "finding_summary": "Client disconnect or follow-up inference could not be exercised.",
+  "remediation": {
+   "action": "review_check",
+   "check": "cancellation",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "No remaining run budget for restart and readiness.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "blocked",
+  "finding_summary": "No remaining run budget for restart and readiness",
+  "remediation": {
+   "action": "review_check",
+   "check": "access",
+   "code": "blocked"
+  }
+ },
+ {
+  "summary": "No remaining run budget for restart and readiness.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "blocked",
+  "finding_summary": "No remaining run budget for restart and readiness",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "blocked"
+  }
+ },
+ {
+  "summary": "No remaining run budget for restart and readiness.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "blocked",
+  "finding_summary": "No remaining run budget for restart and readiness",
+  "remediation": {
+   "action": "review_check",
+   "check": "first_output",
+   "code": "blocked"
+  }
+ },
+ {
+  "summary": "Restart hook did not complete (TimeoutError).",
+  "advice": "Inspect the failed request's HTTP/protocol error, fix the server response or timeout cause, then rerun.",
+  "status": "blocked",
+  "finding_summary": "Restart hook did not complete (TimeoutError)",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "blocked"
+  }
+ },
+ {
+  "summary": "No successful inference within readiness budget.",
+  "advice": "Inspect the failed request's HTTP/protocol error, fix the server response or timeout cause, then rerun.",
+  "status": "blocked",
+  "finding_summary": "No successful inference within readiness budget",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "blocked"
+  }
+ },
+ {
+  "summary": "Internal error in Giraffe (RuntimeError); see the Giraffe log.",
+  "advice": null,
+  "status": "blocked",
+  "finding_summary": "Internal error in Giraffe (RuntimeError); see the Giraffe log.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "blocked"
+  }
+ },
+ {
+  "summary": "No identified requests were admitted within the run budget.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "No identified requests were admitted within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_attribution",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Gateway attribution was not exercised.",
+  "advice": "Inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Gateway attribution was not exercised.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_attribution",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Read-only gateway spend logs were unavailable within the remaining run budget.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "Read-only gateway spend logs were unavailable within the remaining run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_attribution",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Read-only gateway spend logs were unavailable during preflight.",
+  "advice": "Inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Read-only gateway spend logs were unavailable during preflight.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_attribution",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "The final spend-log read could not qualify within the run budget.",
+  "advice": "Raise max_requests (or --max-requests). Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+  "status": "inconclusive",
+  "finding_summary": "The final spend-log read could not qualify within the run budget.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_attribution",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Gateway evidence collection did not complete within its bounded window.",
+  "advice": "Inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Gateway evidence collection did not complete within its bounded window.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_attribution",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Client scheduling delay prevents attributing timing violations to the endpoint.",
+  "advice": "Rerun from an idle load-generator machine and reduce competing client work so streaming timing can be measured.",
+  "status": "inconclusive",
+  "finding_summary": "Client scheduling delay prevents attributing timing violations to the endpoint.",
+  "remediation": {
+   "action": "review_check",
+   "check": "sessions",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Client scheduling delay prevents attributing timing violations to the endpoint.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Client scheduling delay prevents attributing timing violations to the endpoint.",
+  "remediation": {
+   "action": "review_check",
+   "check": "tools",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "Workload exceeded configured timing limits without overlapping client scheduling delay.",
+  "advice": "Rerun from an idle load-generator machine and reduce competing client work so streaming timing can be measured.",
+  "status": "inconclusive",
+  "finding_summary": "Workload exceeded configured timing limits without overlapping client scheduling delay.",
+  "remediation": {
+   "action": "review_check",
+   "check": "prefix",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Workload exceeded configured timing limits without overlapping client scheduling delay.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Workload exceeded configured timing limits without overlapping client scheduling delay.",
+  "remediation": {
+   "action": "review_check",
+   "check": "prefix",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Sustained duration or light-load recovery was not fully observed.",
+  "advice": "Allow 0.015 seconds of sustained traffic with at least 2 successful sustained requests and 2 successful requests in each baseline and recovery batch; Increase --max-duration (current 5 s) or select fewer checks. Raise max_requests (or --max-requests).",
+  "status": "inconclusive",
+  "finding_summary": "Sustained duration or light-load recovery was not fully observed.",
+  "remediation": {
+   "action": "review_check",
+   "check": "recovery",
+   "code": "unfinished"
+  }
+ },
+ {
+  "summary": "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed.",
+  "advice": "Allow 0.015 seconds of sustained traffic with at least 2 successful sustained requests and 2 successful requests in each baseline and recovery batch; Increase --max-duration (current 5 s) or select fewer checks. Raise max_requests (or --max-requests).",
+  "status": "inconclusive",
+  "finding_summary": "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed.",
+  "remediation": {
+   "action": "review_check",
+   "check": "recovery",
+   "code": "cancelled"
+  }
+ },
+ {
+  "summary": "Conversations were not observed concurrently: no session turn's output overlapped another conversation's output; server-side concurrency needs streamed output timing.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Conversations were not observed concurrently: no session turn's output overlapped another conversation's output; server-side concurrency needs streamed output timing.",
+  "remediation": {
+   "action": "review_check",
+   "check": "sessions",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Conversations were not observed concurrently: session concurrency is below two.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Conversations were not observed concurrently: session concurrency is below two.",
+  "remediation": {
+   "action": "review_check",
+   "check": "sessions",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Repetition/load coverage lacks sufficient samples or server-evidenced overlap (overlapping streamed output).",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Repetition/load coverage lacks sufficient samples or server-evidenced overlap (overlapping streamed output).",
+  "remediation": {
+   "action": "review_check",
+   "check": "consistency",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Comparable actual token work and overlapping requests are required for priority observations.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Comparable actual token work and overlapping requests are required for priority observations.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Comparable actual token work and overlapping requests are required for priority observations.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Comparable actual token work and overlapping requests are required for priority observations.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Successful responses do not confirm each declared priority tier.",
+  "advice": "Inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Successful responses do not confirm each declared priority tier.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Overlapping admissions leave saturation uncertain when a request exceeded its reserved RPM.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Overlapping admissions leave saturation uncertain when a request exceeded its reserved RPM.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Strict-mode evidence does not establish the declared saturation threshold.",
+  "advice": "Inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Strict-mode evidence does not establish the declared saturation threshold.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Too few successful samples for workload acceptance. Requested concurrency was not evidenced by overlapping server output.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Too few successful samples for workload acceptance. Requested concurrency was not evidenced by overlapping server output.",
+  "remediation": {
+   "action": "review_check",
+   "check": "consistency",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Too few successful samples for workload acceptance. Server-side concurrency needs streamed output timing.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Too few successful samples for workload acceptance. Server-side concurrency needs streamed output timing.",
+  "remediation": {
+   "action": "review_check",
+   "check": "consistency",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Too few successful samples for workload acceptance. Server-side concurrency needs streamed output timing.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Too few successful samples for workload acceptance. Server-side concurrency needs streamed output timing.",
+  "remediation": {
+   "action": "review_check",
+   "check": "consistency",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Too few successful samples for workload acceptance. Fewer than 32 token positions were compared.",
+  "advice": "Collect at least 2 complete scored answers per tested condition; check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Too few successful samples for workload acceptance. Fewer than 32 token positions were compared.",
+  "remediation": {
+   "action": "review_check",
+   "check": "consistency",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Useful first-output timing unavailable for some responses.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Useful first-output timing unavailable for some responses.",
+  "remediation": {
+   "action": "review_check",
+   "check": "first_output",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Configured generation limits cannot be checked with available stream or token measurements.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; enable streamed logprobs or cumulative completion token usage alongside streamed content (request_options.stream_options.continuous_usage_stats: true on a compatible server); final-only usage cannot establish generation pace; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Configured generation limits cannot be checked with available stream or token measurements.",
+  "remediation": {
+   "action": "review_check",
+   "check": "generation",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Too few measurable streamed answers to assess generation pace.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Too few measurable streamed answers to assess generation pace.",
+  "remediation": {
+   "action": "review_check",
+   "check": "generation",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Recovery ratio requires matching latency and first-output baseline evidence.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Recovery ratio requires matching latency and first-output baseline evidence.",
+  "remediation": {
+   "action": "review_check",
+   "check": "recovery",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Some responses exhausted Giraffe's output budget before an answer; policy evidence is incomplete. Policy request timing could not be established within the observation window.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Some responses exhausted Giraffe's output budget before an answer; policy evidence is incomplete. Policy request timing could not be established within the observation window.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Workload exceeded configured timing limits.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Workload exceeded configured timing limits.",
+  "remediation": {
+   "action": "review_check",
+   "check": "prefix",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Per-user delivery measured; no acceptance criteria selected.",
+  "advice": "Enable streaming (stream: true, omit --no-stream), disable response buffering along the route; collect at least 2 responses with the required timing measurements, then rerun the same workload.",
+  "status": "inconclusive",
+  "finding_summary": "Per-user delivery measured; no acceptance criteria selected.",
+  "remediation": {
+   "action": "review_check",
+   "check": "multi_user",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Timing has too few successful samples or overlapping client scheduling delay.",
+  "advice": "Set samples (or --samples) and any test_options.generation.samples override to at least 2, then allow those serial requests to complete within the request and time budgets.",
+  "status": "inconclusive",
+  "finding_summary": "Timing has too few successful samples or overlapping client scheduling delay.",
+  "remediation": {
+   "action": "review_check",
+   "check": "generation",
+   "code": "insufficient_timing_samples"
+  }
+ },
+ {
+  "summary": "Too few successful samples for workload acceptance.",
+  "advice": "Collect at least 2 complete scored answers per tested condition; check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Too few successful samples for workload acceptance.",
+  "remediation": {
+   "action": "review_check",
+   "check": "prefix",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Insufficient completed independent sessions per mode.",
+  "advice": "Complete each configured session mode with at least two overlapping streamed conversations and inspect any wrong recall answers.",
+  "status": "inconclusive",
+  "finding_summary": "Insufficient completed independent sessions per mode.",
+  "remediation": {
+   "action": "review_check",
+   "check": "sessions",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Some fixtures have no complete, locally scored answer.",
+  "advice": "Collect at least 2 complete scored answers per tested condition; check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Some fixtures have no complete, locally scored answer.",
+  "remediation": {
+   "action": "review_check",
+   "check": "correctness",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Some fixtures have no complete, locally scored answer.",
+  "advice": "Collect at least 2 complete scored answers per tested condition; check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Some fixtures have no complete, locally scored answer.",
+  "remediation": {
+   "action": "review_check",
+   "check": "correctness",
+   "code": "cancelled"
+  }
+ },
+ {
+  "summary": "Some fixtures have no complete, locally scored answer.",
+  "advice": "Collect at least 2 complete scored answers per tested condition; check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Some fixtures have no complete, locally scored answer.",
+  "remediation": {
+   "action": "review_check",
+   "check": "json",
+   "code": "cancelled"
+  }
+ },
+ {
+  "summary": "Concurrent requests: some cases lack complete scored evidence.",
+  "advice": "Collect at least 2 complete scored answers per tested condition; check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Concurrent requests: some cases lack complete scored evidence.",
+  "remediation": {
+   "action": "review_check",
+   "check": "correctness",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Concurrent requests: some scored cases lack evidence of overlapping responses.",
+  "advice": "Enable parallel serving on the server and streaming (stream: true, omit --no-stream), disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel.",
+  "status": "inconclusive",
+  "finding_summary": "Concurrent requests: some scored cases lack evidence of overlapping responses.",
+  "remediation": {
+   "action": "review_check",
+   "check": "correctness",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Requested workload coverage unfinished within shared budgets.",
+  "advice": "Enable cached-token usage reporting, check the server's prefix-cache configuration and rerun the repeat and independent controls.",
+  "status": "inconclusive",
+  "finding_summary": "Requested workload coverage unfinished within shared budgets.",
+  "remediation": {
+   "action": "review_check",
+   "check": "prefix",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Requested workload coverage unfinished within shared budgets.",
+  "advice": "Complete each configured session mode with at least two overlapping streamed conversations and inspect any wrong recall answers.",
+  "status": "inconclusive",
+  "finding_summary": "Requested workload coverage unfinished within shared budgets.",
+  "remediation": {
+   "action": "review_check",
+   "check": "sessions",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Requested workload coverage unfinished within shared budgets.",
+  "advice": "Inspect differing answers and token probabilities, verify deterministic serving settings and rerun the same shapes and concurrency levels.",
+  "status": "inconclusive",
+  "finding_summary": "Requested workload coverage unfinished within shared budgets.",
+  "remediation": {
+   "action": "review_check",
+   "check": "consistency",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Requested workload coverage unfinished within shared budgets.",
+  "advice": "Inspect the tool protocol and argument outcomes, enable the server's tool parser and correct the configured tool contract, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "Requested workload coverage unfinished within shared budgets.",
+  "remediation": {
+   "action": "review_check",
+   "check": "tools",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "No request reached an evaluated outcome; every request was stopped or not sent.",
+  "advice": "Inspect the failed request's HTTP/protocol error, fix the server response or timeout cause, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "No request reached an evaluated outcome; every request was stopped or not sent.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "No valid access response; timeout or inference failure observed.",
+  "advice": "Inspect the failed request's HTTP/protocol error, fix the server response or timeout cause, then rerun.",
+  "status": "inconclusive",
+  "finding_summary": "No valid access response; timeout or inference failure observed.",
+  "remediation": {
+   "action": "review_check",
+   "check": "access",
+   "code": "inconclusive"
+  }
+ },
+ {
+  "summary": "Invalid completions, errors or timeouts exceeded the configured allowance.",
+  "advice": "Inspect the failed request's HTTP/protocol error, fix the server response or timeout cause, then rerun.",
+  "status": "fail",
+  "finding_summary": "Invalid completions, errors or timeouts exceeded the configured allowance.",
+  "remediation": {
+   "action": "review_check",
+   "check": "serving",
+   "code": "fail"
+  }
+ },
+ {
+  "summary": "Admitted requests exceeded the declared RPM allowance in the isolated window.",
+  "advice": "Inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload.",
+  "status": "fail",
+  "finding_summary": "Admitted requests exceeded the declared RPM allowance in the isolated window.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_policy",
+   "code": "fail"
+  }
+ },
+ {
+  "summary": "Gateway evidence endpoint is not configured.",
+  "advice": null,
+  "status": "inconclusive",
+  "finding_summary": "Gateway evidence endpoint is not configured.",
+  "remediation": {
+   "action": "review_check",
+   "check": "gateway_access",
+   "code": "inconclusive"
+  }
+ }
+]

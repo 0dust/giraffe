@@ -213,11 +213,11 @@ def test_reasoning_budget_records_make_serving_and_first_output_inconclusive(mon
         limits=Limits(min_samples=5, first_output_ms=200), stop_after_errors=2)))
     serving, first = check(report, "serving"), check(report, "first_output")
     assert serving.status == "inconclusive"
-    assert "raise max_output_tokens" in serving.summary
+    assert "Raise max_output_tokens" in serving.advice
     assert serving.metrics["reasoning_budget_exhausted"] == serving.metrics["attempted"] > 0
     assert serving.metrics["failed"] == 0
     assert first.status == "inconclusive"
-    assert "raise max_output_tokens" in first.summary
+    assert "Raise max_output_tokens" in first.advice
     assert report.abort_reason is None and report.overall != "pass"
 
 

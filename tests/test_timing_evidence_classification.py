@@ -5,6 +5,7 @@ import pytest
 from giraffe import runner
 from giraffe.client import REASONING_BUDGET_ERROR
 from giraffe.models import CheckResult, Limits, RequestRecord
+from tests.check_text import shown
 from tests.test_runner import config
 
 
@@ -88,10 +89,10 @@ def test_reasoning_without_usage_breakdown_explains_generation_limit(
     assert result.metrics["generation_rate_samples"] == 0
     assert result.metrics["missing_timing_metrics"] == ["generation_tokens_per_second"]
     assert "reasoning-token usage breakdown" in result.finding_summary
-    assert "reports reasoning-token usage separately" in result.summary
+    assert "reports reasoning-token usage separately" in result.advice
     # Separated reasoning usage alone cannot yield pace without counts at answer reads.
-    assert ("enable streamed logprobs" in result.summary) is not streamed_logprobs
-    assert "disable response buffering" not in result.summary
+    assert ("enable streamed logprobs" in result.advice) is not streamed_logprobs
+    assert "disable response buffering" not in shown(result).lower()
     assert all(record.output_tokens is None for record in records)
     assert result.remediation == {"action": "review_check", "check": "generation",
                                   "code": "unseparated_reasoning_tokens"}
@@ -107,9 +108,9 @@ def test_reasoning_limit_keeps_remedy_for_other_missing_timing():
 
     assert result.metrics["missing_timing_metrics"] == ["generation_tokens_per_second", "stream_gap_ms"]
     assert result.metrics["reason_code"] == "unseparated_reasoning_tokens"
-    assert "reports reasoning-token usage separately" in result.summary
-    assert "disable response buffering along the route" in result.summary
-    assert "enable streamed logprobs" not in result.summary
+    assert "reports reasoning-token usage separately" in result.advice
+    assert "disable response buffering along the route" in result.advice
+    assert "enable streamed logprobs" not in shown(result).lower()
 
 
 def test_reasoning_without_any_usage_retains_stream_evidence_remedy():
@@ -120,7 +121,7 @@ def test_reasoning_without_any_usage_retains_stream_evidence_remedy():
 
     assert result.status == "inconclusive"
     assert result.metrics.get("reason_code") != "unseparated_reasoning_tokens"
-    assert "enable streamed logprobs" in result.summary
+    assert "enable streamed logprobs" in result.advice
     assert "reasoning-token usage breakdown" not in result.finding_summary
 
 
@@ -132,7 +133,7 @@ def test_mixed_missing_counts_retain_stream_evidence_remedy():
 
     assert result.status == "inconclusive"
     assert result.metrics.get("reason_code") != "unseparated_reasoning_tokens"
-    assert "enable streamed logprobs" in result.summary
+    assert "enable streamed logprobs" in result.advice
 
 
 def test_plain_output_missing_counts_retains_stream_evidence_remedy():
@@ -141,5 +142,5 @@ def test_plain_output_missing_counts_retains_stream_evidence_remedy():
     result = assess("generation", records, min_output_tokens_per_second=1)
 
     assert result.status == "inconclusive"
-    assert "enable streamed logprobs" in result.summary
+    assert "enable streamed logprobs" in result.advice
     assert "reasoning-token usage breakdown" not in result.finding_summary

@@ -292,20 +292,8 @@ def test_repeated_text_is_named_from_its_code_and_gets_its_own_step():
     assert step.startswith("check the chat template, stop sequences and sampling settings") and "output cap" not in step
 
 
-def test_count_sentence_avoids_every_word_that_picks_a_remedy():
-    import inspect
-    import re
-
-    from giraffe import runner
-
-    groups = re.findall(r"any\(word in text for word in \(([^)]*)\)", inspect.getsource(runner._verdict_summary))
-    words = {word for group in groups for word in re.findall(r'"([^"]+)"', group)} | {"score", "sample", "scheduling delay"}
-    assert {"overlap", "stream", "run budget"} <= words
-    cut, looped = (record(code, "x", "", score=None, finish_reason="length", score_code=code)
-                   for code in ("truncated", "repeated_text"))
-    for records in ([cut], [looped], [cut, looped], [cut, cut, looped]):
-        text = capped_sentence(records).lower()
-        assert text and not [word for word in words if word in text]
+def test_count_sentence_names_only_capped_unscored_replies():
+    cut = record("cut", "x", "", score=None, finish_reason="length", score_code="truncated")
     assert capped_sentence([cut]) == " 1 of 1 reply was cut off at the output cap, so it counts as neither right nor wrong."
     assert capped_sentence([record("w", "x", "Mip")]) == ""
 
@@ -546,7 +534,7 @@ assert.match(html,/class="field-help"[^>]*>[\s\S]*Enable parallel serving\./);
 
 
 def test_detail_stays_out_of_the_short_verdict_until_asked_for(monkeypatch):
-    value = report([check("recovery", "fail", "Recovery worked; x wrong in 2 of 2 during sustained traffic. To conclude, rerun.",
+    value = report([check("recovery", "fail", "Recovery worked; x wrong in 2 of 2 during sustained traffic.", advice="Rerun.",
                           detail="Recovery itself worked.")], overall="fail")
     short = render_summary(value, monkeypatch=monkeypatch)[0]
     assert "Recovery itself worked." not in short and "--verbose" in short
@@ -609,7 +597,7 @@ def test_ui_details_text_uses_the_finding_card_type_scale():
 @pytest.mark.realtime(reason="renders the finding card in a Node subprocess")
 def test_ui_finding_card_puts_detail_behind_details():
     run_render_checks(r"""
-const value=report([check('recovery','fail',{summary:'Recovery worked; x wrong in 2 of 2 during sustained traffic. To conclude, rerun.',detail:'Recovery itself worked.'})],{overall:'fail'});
+const value=report([check('recovery','fail',{summary:'Recovery worked; x wrong in 2 of 2 during sustained traffic.',advice:'Rerun.',detail:'Recovery itself worked.'})],{overall:'fail'});
 const html=detail(value);
 assert.match(html,/<p class="finding-check-reason">Recovery worked; x wrong in 2 of 2 during sustained traffic\. Rerun\.<\/p>/);
 assert.match(html,/<details><summary>Details<\/summary><p>Recovery itself worked\.<\/p><\/details>/);

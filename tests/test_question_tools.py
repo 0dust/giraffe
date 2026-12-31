@@ -18,6 +18,7 @@ from giraffe.models import ConfigDraft, RequestPackCase, RequestPackMessage, Req
 from giraffe.question_stack import message_chars, stack_details, stack_text, tools_chars
 from giraffe.request_pack import pack_specs
 from giraffe.storage import write_metadata
+from tests.check_text import shown
 from tests.test_web import browser, finished, report as web_report, start
 from tests.virtual_clock import run_virtual
 
@@ -673,7 +674,7 @@ async def test_recovered_journal_rows_keep_the_tool_call_mark(tmp_path):
     write_metadata(directory, {"id": "live-tool", "state": "running", "started_at": now, "heartbeat_at": now,
                                "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config,
                                "targets": [{"name": "local", "model": "test", "url": "http://local"}]})
-    lines = [{"type": "header", "schema_version": "8", "manifest": {"config": config}},
+    lines = [{"type": "header", "schema_version": "9", "manifest": {"config": config}},
              {"type": "record", "budget_request_slot": 0, "record": judged_tool_reply().model_dump(mode="json")}]
     (directory / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
     async with browser(tmp_path) as client:
@@ -928,7 +929,7 @@ def test_recovery_keeps_the_score_of_a_tool_call_reply_to_a_judge_question(tmp_p
     dumped = config.model_dump(mode="json")
     write_metadata(tmp_path, {"id": "r", "state": "interrupted", "started_at": now, "config": dumped,
                               "targets": [{"name": "local", "model": "test", "url": "http://local"}]})
-    lines = [{"type": "header", "schema_version": "8", "manifest": {"config": dumped}},
+    lines = [{"type": "header", "schema_version": "9", "manifest": {"config": dumped}},
              {"type": "record", "budget_request_slot": 0, "record": record.model_dump(mode="json")}]
     (tmp_path / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
     recovered, = recover_evidence(tmp_path, {}).requests
@@ -974,8 +975,8 @@ def test_an_unscored_tool_call_reply_is_explained_as_one(monkeypatch):
     report = simulate(monkeypatch, [question], default_concurrency=2)
     check = next(check for check in report.checks if check.id == "correctness")
     assert check.status == "inconclusive"
-    assert "add an answer check to each question the model answered with a tool call" in check.summary
-    assert "AI judge" not in check.summary
+    assert "Add an answer check to each question the model answered with a tool call" in check.advice
+    assert "AI judge" not in shown(check)
     text = json.dumps(build_performance(report, target="local"))
     assert "replies were tool calls, and Must not contain alone cannot check them" in text
     assert "no scorer reason" not in text

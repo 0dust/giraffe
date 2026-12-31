@@ -28,6 +28,7 @@ from giraffe.models import (
 )
 from giraffe.planning import request_plan
 from giraffe.runner import _Run, _checks
+from tests.check_text import shown
 from tests.clock_helpers import seam_time
 from tests.test_concurrent_load import run_load_virtual
 
@@ -564,7 +565,7 @@ def test_burst_preparation_failure_keeps_all_evidence_and_counts_only_dispatches
         assert point["reason_code"] == "not_dispatched"
         workload, = check.metrics["workloads"]
         assert "local request preparation failed" in workload["reason"]
-        assert "Correct the request inputs and rerun." in check.summary
+        assert "Correct the request inputs and rerun." in check.advice
         assert set(point["request_ids"]) == {r.id for r in run.records} == {"r1", "r2"}
         assert (point["dispatched"], point["not_sent"], point["scheduled"]) == (1, 1, 2)
         assert workload["key_results"][0]["items"][0]["value_text"] == "1 / 2"
@@ -825,11 +826,11 @@ def test_load_correctness_reports_explicit_refusals(answer, refused):
     assert (group["scored"], group["correct"], group["refused"]) == (1, 0, refused)
     if refused:
         assert "model refusals accounted for 1 of 1 wrong answers" in check.finding_summary
-        assert "Review the recorded responses" in check.summary
-        assert "scoring configuration" not in check.summary
+        assert "Review the recorded responses" in check.advice
+        assert "scoring configuration" not in shown(check)
     else:
-        assert "refusals" not in check.summary
-        assert "scoring configuration" in check.summary
+        assert "refusals" not in shown(check)
+        assert "scoring configuration" in check.advice
 
 
 def test_stress_long_long_and_ceil_coverage():

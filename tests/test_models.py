@@ -1,3 +1,4 @@
+from tests.check_text import shown
 import pytest
 from pydantic import ValidationError
 
@@ -245,7 +246,7 @@ def test_serial_answer_verdict_preserves_concurrency_intent_on_round_trip(explic
         assert result.metrics['evidenced_overlap'] < 2
         if not explicit:
             # Untested concurrency is a separate caveat, never part of the pass sentence.
-            assert 'overlap' not in result.summary
+            assert 'overlap' not in shown(result)
             assert result.caveat['label'] == 'Concurrency not tested'
             assert 'no two streamed answers overlapped' in result.caveat['text']
 

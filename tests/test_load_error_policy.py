@@ -1,5 +1,6 @@
 """Concurrent load failures stay scoped to their acceptance check."""
 
+from tests.check_text import shown
 from types import SimpleNamespace
 
 import pytest
@@ -178,5 +179,5 @@ def test_disconnected_cause_is_kept_in_concise_load_summary():
     )
     assert "Could not connect to http://localhost:1234 (ConnectError); no checks could run." in check.summary
     assert "load conditions unfinished:" in check.summary
-    assert len(check.summary.split(". ")) == 2
-    assert "Start the server" in check.summary
+    assert len(shown(check).split(". ")) == 2
+    assert "Start the server" in check.advice

@@ -3,7 +3,8 @@ import pytest
 
 from giraffe.models import required_concurrency
 from giraffe.planning import request_plan
-from giraffe.reporting import compare_baseline
+from giraffe.reporting import compare_baseline, comparison_summary
+from tests.check_text import shown
 from tests.test_gateway_policy import exercise
 from tests.test_ux_results import run_render_checks
 
@@ -123,7 +124,9 @@ async def test_baseline_preserves_current_inconclusive_policy_reason(monkeypatch
     rows = [row for row in compared.baseline["targets"][0]["comparisons"] if row["metric"] == "policy_acceptance"]
     row, = rows
     assert row["status"] == "inconclusive"
-    assert row["reason"] == current_check.summary
+    summary_row, = comparison_summary(compared)["rows"]
+    assert summary_row["reason"] == row["reason"]
+    assert current_check.advice and row["reason"] == shown(current_check)
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -146,6 +149,7 @@ async def test_baseline_counts_one_policy_failure_and_keeps_each_identity_outcom
     assert "1 material metric regression(s)" in target["summary"]
     row, = target["comparisons"]
     assert row["metric"] == "policy_acceptance" and row["status"] == "fail"
+    assert baseline_check.advice is None and current_check.advice and row["reason"] == shown(current_check)
     assert row["baseline_samples"] == row["current_samples"] == 13
     for side, check in (("baseline", baseline_check), ("current", current_check)):
         assert row[f"{side}_outcomes"] == check.metrics["gateway_policy"]["users"]
@@ -166,12 +170,14 @@ assert.equal((html.match(/peer · 8 admitted · 0 rejected/g)||[]).length,2);
 async def test_matching_legacy_policy_summaries_do_not_establish_a_baseline(monkeypatch):
     check, report, _ = await exercise(monkeypatch, full=True)
     assert check.status == "pass"
-    assert compare_baseline(report, report.model_copy(deep=True)).baseline["status"] == "pass"
+    passing = compare_baseline(report, report.model_copy(deep=True)).baseline
+    assert passing["status"] == "pass" and passing["targets"][0]["comparisons"][0]["reason"] == check.summary
 
     check.metrics["gateway_policy"]["version"] = 7
     compared = compare_baseline(report, report.model_copy(deep=True)).baseline
     assert compared["status"] == "inconclusive"
-    assert all(row["status"] == "inconclusive" for row in compared["targets"][0]["comparisons"])
+    assert all(row["status"] == "inconclusive" and "do not match" in row["reason"]
+               for row in compared["targets"][0]["comparisons"])
 
 
 @pytest.mark.usefixtures("local_tokenizer")

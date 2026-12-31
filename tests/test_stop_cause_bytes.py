@@ -22,7 +22,7 @@ def outcome_bytes(report, events):
         "limits": value["limits_reached"], "stop_cause": observation.get("stop_cause"),
         "judging_stop": (observation.get("judging") or {}).get("stop_reason"),
         "checks": sorted((check["target"], check["id"], check["status"], check.get("summary"),
-                          check.get("finding_summary"), json.dumps(check.get("remediation"), sort_keys=True),
+                          check.get("advice"), check.get("finding_summary"), json.dumps(check.get("remediation"), sort_keys=True),
                           (check.get("metrics") or {}).get("reason_code"))
                          for check in value["checks"]),
         "records": sorted(Counter((record["status"], record.get("error"), record.get("termination_reason"))

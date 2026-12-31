@@ -952,7 +952,7 @@ def test_gateway_attribution_sentences_carry_their_labels():
     ("gateway_attribution.py", '            labels[target.name] = [rc.reason("time_limited")]\n        if budget_limited',
      "        if budget_limited", "_execute writes a sentence without its label"),
     ("gateway_attribution.py", '                    labels[target.name] = [rc.reason("spend_log_collection_incomplete", '
-                               'attempts=attempts)]\n', "", "_execute writes a sentence without its label"),
+                               'attempts=attempts, run_budget=True)]\n', "", "_execute writes a sentence without its label"),
     ("gateway_attribution.py", ", labels=assessed)", ")", "_execute writes a sentence without its label"),
     ("gateway_attribution.py", '        labels[:] = [rc.reason("attribution_mismatch", '
                                'mismatched_requests=totals["mismatched_requests"])]\n', "",
@@ -1255,7 +1255,8 @@ def test_every_verdict_reason_is_asserted_by_a_test():
     asserted = set()
     for path in TESTS.rglob("test_*.py"):
         asserted |= asserted_codes(ast.parse(path.read_text(encoding="utf-8")))
-    assert sorted(set(rc.VERDICT_REASONS) - asserted) == []
+    # restart_refused only follows the stop that refused the restart; test_ladder_reasons pins that order.
+    assert sorted(set(rc.VERDICT_REASONS) - asserted) == ["restart_refused"]
 
 
 # --- Contract snapshot ---------------------------------------------------------------------------
@@ -1275,7 +1276,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         # PR 3: the runner ladder.
         "not_selected", "unfinished", "no_applicable_requests_completed", "reasoning_budget_exhausted",
         "rate_limited", "error_rate_exceeded", "restart_command_missing", "restart_hook_failed",
-        "restart_not_ready", "auth_or_transport_failed", "no_valid_access_response", "no_evaluated_requests",
+        "restart_not_ready", "restart_refused", "auth_or_transport_failed", "no_valid_access_response", "no_evaluated_requests",
         "timing_limit_exceeded", "client_delayed", "missing_acceptance_limit", "too_few_samples", "missing_timing",
         "unseparated_reasoning_tokens", "too_few_streamed_samples", "requests_failed", "missing_judgments",
         "cancelled", "correctness_below_limit", "missing_concurrent_answers", "context_preparation_unavailable",

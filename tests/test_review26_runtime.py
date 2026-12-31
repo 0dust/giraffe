@@ -5,6 +5,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.models import RunConfig
+from tests.check_text import shown
 from tests.test_runner import FakeClient
 
 
@@ -90,8 +91,8 @@ async def test_output_remedy_names_the_check_override_that_reached_its_cap(monke
             **({"concurrency": 1} if check_id == "correctness" else {})}}))
     check = next(check for check in report.checks if check.id == check_id)
     assert check.status == "inconclusive"
-    assert f"test_options.{check_id}.max_output_tokens above 80" in check.summary
-    assert "--max-output-tokens" not in check.summary
+    assert f"test_options.{check_id}.max_output_tokens above 80" in check.advice
+    assert "--max-output-tokens" not in shown(check)
 
 
 def test_burst_warning_accounts_for_other_endpoints_using_shared_slots():

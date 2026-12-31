@@ -9,6 +9,7 @@ from giraffe.load_test import result
 from giraffe.models import RunConfig
 from giraffe.planning import request_plan
 from giraffe.web import _configuration_errors
+from tests.check_text import shown
 from tests.test_concurrent_load import TARGET, configuration, perform
 from tests.test_concurrent_load import run_load_virtual
 
@@ -121,7 +122,7 @@ def test_nonpassing_final_summary_names_only_deciding_points_and_limits_them(sta
     run.observations['local']['load_test'] = {'points': points, 'context_windows': {'local': 4096}}
     monkeypatch.setattr(load_test, '_assess_point', lambda *_: {})
     monkeypatch.setattr(load_test, 'publish_point', lambda *_: None)
-    summary = result(run, configured.targets[0]).summary
+    summary = shown(result(run, configured.targets[0]))
     assert summary.startswith('5 of 6 load conditions ')
     assert len(summary.split('. ')) == 2
     assert all(f'Deciding reason {i}' not in summary for i in range(6))

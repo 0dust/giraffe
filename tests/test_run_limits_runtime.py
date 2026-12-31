@@ -12,6 +12,7 @@ from giraffe import runner
 from giraffe.client import LLMClient
 from giraffe.conditions import condition_for
 from giraffe.models import RunConfig, required_concurrency
+from tests.check_text import shown
 from tests.test_runner import FakeClient, pack_config
 from tests.clock_helpers import patch_clock
 from tests.virtual_clock import run_virtual
@@ -184,7 +185,7 @@ def test_recovery_unlimited_allowance_prime_and_effective_windows(client, monkey
         windows = check.metrics["rolling_windows"]
         assert windows and all(window["attempted"] == 2 for window in windows[:-1])
         assert sum(window["attempted"] for window in windows) == check.metrics["sustained"]["attempted"]
-        assert "max_requests" not in check.summary
+        assert "max_requests" not in shown(check)
 
     run_virtual(monkeypatch, scenario())
 
@@ -318,7 +319,7 @@ async def test_preparation_deadline_is_saved_when_target_finishes_before_stop_mo
     check = next(check for check in report.checks if check.id == "load")
     assert check.status == "inconclusive"
     assert "run deadline reached" in check.summary
-    assert "--max-duration" in check.summary
+    assert "--max-duration" in check.advice
     saved = report.model_dump(mode="json")
     assert saved["abort_reason"] == report.abort_reason
     assert saved["limits_reached"] == report.limits_reached
