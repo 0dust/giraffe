@@ -752,10 +752,11 @@ usage. Tokens received in one client network read form one arrival.
   tokens - tokens in the first arrival)`. With logprob counts it equals the
   TPOT estimate, except when the leading or trailing answer read is
   whitespace-only.
-- **ITL** is the gap in milliseconds between consecutive arrivals, one sample
-  per arrival. Tokens that arrive together are one arrival, never a 0 ms gap;
-  when arrivals hold several tokens, the ITL details give the average tokens
-  per arrival.
+- **ITL** is the gap in milliseconds between consecutive arrivals. Three
+  arrivals give two gaps. Tokens received together form one arrival and add
+  no extra gaps. When tokens arrive together, the details show how many
+  arrivals held multiple tokens and the mean tokens per arrival. Both figures
+  cover only replies that qualify for ITL, excluding single-arrival replies.
 - **Answer read gaps** skip whitespace-only reads, while ITL counts a
   whitespace-only read that carries proven tokens as an arrival: reads `A`, a
   space and `B` at 100, 200 and 400 ms give one 300 ms read gap and ITL gaps of
@@ -763,8 +764,19 @@ usage. Tokens received in one client network read form one arrival.
 
 `vllm bench serve` records one gap per streamed chunk, and SGLang
 `bench_serving` divides a chunk's gap by its new tokens when speculative
-decoding is on. Giraffe records one gap per network read, so its ITL can differ
-from both. With speculative decoding, vLLM can accept the stop token in the
+decoding is on. Giraffe times the gap between answer reads, so its ITL can
+differ from both.
+
+When comparing ITL with server histograms, match the requests and time
+window and check what each sample represents. [vLLM](https://docs.vllm.ai/en/latest/design/metrics/)
+measures gaps between engine outputs separately from per-request TPOT.
+[SGLang](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/observability/metrics_collector.py)
+divides an interval by the number of new tokens and counts that value once
+per token. Several outputs can share a client read, even on a direct
+connection. A difference in p95 alone cannot tell you how much delay the
+network added or where tokens were grouped.
+
+With speculative decoding, vLLM can accept the stop token in the
 answer's last step: its logprob is listed but its text is not streamed. When
 that event finishes with `stop`, Giraffe leaves out that last entry and handles
 usage as for an unstreamed stop token (below).

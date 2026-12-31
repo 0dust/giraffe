@@ -26,7 +26,7 @@ from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition, an explanation or a name it quotes changes: stored summaries of another
 # version are recomputed.
-PERFORMANCE_SCHEMA = 10
+PERFORMANCE_SCHEMA = 14
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),

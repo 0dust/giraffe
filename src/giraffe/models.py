@@ -3190,7 +3190,10 @@ class RequestRecord(PersistedModel):
 
     @property
     def returned_tool_calls(self) -> bool:
-        return self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
+        """Structural events survive removal of tool names and arguments."""
+        return (self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
+                or any(event.get("kind") == "tool_call" for event in self.response_events)
+                or any(event.get("kind") == "tool_arguments" for event in self.output_events))
 
     @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
@@ -3200,18 +3203,20 @@ class RequestRecord(PersistedModel):
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
         if self.returned_tool_calls:
-            return "tool_call", "Tool-call replies have no answer-token stream to time."
+            return "tool_call", "Tool-call replies do not establish answer-token pace."
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."
             return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1:
             return "short_answer", "Reply had one answer token or fewer."
-        if self.answer_reads < 2:
-            return "single_read", "Answer arrived in fewer than two network reads."
-        if (self.first_output_ms is None or self.last_output_ms is None
+        if self.answer_reads == 1:
+            return "single_read", "Only one network read contained visible answer text."
+        if self.answer_reads < 1 and self.read_timestamps_truncated:
+            return "truncated", "Answer-read timing evidence was truncated."
+        if (self.answer_reads < 1 or self.first_output_ms is None or self.last_output_ms is None
                 or self.last_output_ms <= self.first_output_ms):
-            return "no_timing", "First/last answer times were not recorded."
+            return "no_timing", "First/last answer times do not establish an interval."
         first, last = self.first_read_output_tokens, self.last_read_output_tokens
         if first is None or last is None or not 0 < first < last <= self.output_tokens:
             return "final_only_usage", "Token counts at the first and last answer reads were not recorded."
