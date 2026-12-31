@@ -2795,7 +2795,7 @@ function metricsSource(target) {
 function rememberMetricsProfiles(targets) {const target=targets?.[0];if(target)metricsProfiles.set(metricsSource(target),target.metrics_profile || 'unknown');}
 // Session memory first, then the newest run on the same source: its target with this url and model, else its agreed
 // profile, else auto-detect ('unknown' recorded there means auto-detect ran again).
-function knownMetricsProfile(target) {
+function knownMetricsProfile(target,fallback='unknown') {
   const source=metricsSource(target),url=String(target?.url || '').trim(),model=String(target?.model || '').trim();
   if(metricsProfiles.has(source))return metricsProfiles.get(source);
   for(const run of state.runs || []){
@@ -2803,7 +2803,7 @@ function knownMetricsProfile(target) {
     const exact=matches.find(past=>String(past.url || '').trim()===url&&String(past.model || '').trim()===model),profiles=new Set(matches.map(past=>past.metrics_profile || 'unknown'));
     return exact?exact.metrics_profile || 'unknown':profiles.size===1?[...profiles][0]:'unknown';
   }
-  return 'unknown';
+  return fallback;
 }
 function quickFillFor(target) {return quickFill?.source===metricsSource({url:target?.url})?quickFill:null;}
 function declaredEngine(target) {
@@ -2813,7 +2813,11 @@ function declaredEngine(target) {
 }
 function resolvedMetricsProfile(previous,next) {
   const selected=!String(next.metrics_url || '').trim()&&quickFillFor(next);
-  return selected?selected.profile:metricsSource(previous)===metricsSource(next)?previous.metrics_profile || 'unknown':knownMetricsProfile(next);
+  const sameSource=metricsSource(previous)===metricsSource(next),current=previous.metrics_profile || 'unknown';
+  // Re-entering an exporter restores its saved parser even when its address equals the server's /metrics.
+  if(String(next.metrics_url || '').trim()&&!String(previous.metrics_url || '').trim())
+    return knownMetricsProfile(next,sameSource?current:'unknown');
+  return selected?selected.profile:sameSource?current:knownMetricsProfile(next);
 }
 function retargetMetricsProfile(previous,next,profile=null) {
   profile ||= resolvedMetricsProfile(previous,next);

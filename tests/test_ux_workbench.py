@@ -550,4 +550,12 @@ await load({url:'http://localhost:8000/v1',metrics_url:exporter,metrics_profile:
 useRuntimeShortcut('TensorRT-LLM');assert.equal(profile(),'sglang');
 assert.equal(metricsProfiles.get(metricsSource({metrics_url:exporter})),'sglang');
 typeMetrics('');assert.equal(profile(),'tensorrt-llm');
+typeMetrics(exporter);assert.equal(profile(),'sglang');
+typeMetrics('');assert.equal(profile(),'tensorrt-llm');
+// A saved run also restores the exporter when no session entry exists.
+metricsProfiles.clear();state.runs=[{targets:[{...state.config.targets[0],metrics_url:exporter,metrics_profile:'sglang'}]}];
+typeMetrics(exporter);assert.equal(profile(),'sglang');
+// With no remembered exporter, adding the same scrape address preserves the current parser.
+typeMetrics('');metricsProfiles.clear();state.runs=[];
+typeMetrics('http://LOCALHOST:8000/metrics');assert.equal(profile(),'tensorrt-llm');
 ''')
