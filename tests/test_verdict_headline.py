@@ -11,7 +11,9 @@ from giraffe.performance import same_value_as
 from giraffe.planning import request_plan
 from giraffe.report_export import _noscript, _page_title
 from giraffe.reporting import request_count_breakdown, request_count_summary
+from giraffe.run_wire import api_report
 from giraffe.summary_model import build_run_summary, headline_detail, run_headline, under_headline
+from giraffe.stop_cause import stop_kind_of
 from tests.summary_fixtures import check, render_summary, report
 from tests.test_ux_results import run_render_checks
 
@@ -96,7 +98,7 @@ def test_checks_a_stop_left_unfinished_are_not_counted_as_inconclusive():
 
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_run_page_headline_and_the_line_under_it_match_the_cli():
-    reports = {name: value.model_dump(mode="json") for name, value in cases().items()}
+    reports = {name: api_report(value) for name, value in cases().items()}
     expected = {name: [run_headline(value), headline_detail(value)] for name, value in cases().items()}
     run_render_checks(f"""
 const reports={json.dumps(reports)},expected={json.dumps(expected)};
@@ -168,7 +170,7 @@ def test_exported_page_title_and_fallback_carry_the_whole_run_headline():
 
 
 def run_render_checks_title(value, expected):
-    detail = {"id": "run", "state": "completed", "report": value.model_dump(mode="json"),
+    detail = {"id": "run", "state": "completed", "report": api_report(value),
               "config": value.manifest["config"]}
     run_render_checks(f"""
 $('#main').innerHTML='';state.detail={json.dumps(detail)};state.runs=[];state.active=null;
@@ -335,7 +337,8 @@ def test_a_cancelled_run_without_a_summary_names_the_reason_once():
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_line_under_the_headline_and_its_details_are_the_same_in_terminal_and_run_page():
     values = parity_cases()
-    reports = {name: value.model_dump(mode="json") for name, value in values.items()}
+    reports = {name: api_report(value) for name, value in values.items()}
+    kinds = {name: stop_kind_of(value) for name, value in values.items()}
     expected = {name: list(under_headline(value)) for name, value in values.items()}
     # The terminal prints exactly that line under the headline, and the details only with --verbose.
     for name, value in values.items():
@@ -344,9 +347,9 @@ def test_line_under_the_headline_and_its_details_are_the_same_in_terminal_and_ru
         assert flat(line) in flat(plain), name
         assert all(flat(part) in flat(verbose) and flat(part) not in flat(plain) for part in details), name
     run_render_checks(f"""
-const reports={json.dumps(reports)},expected={json.dumps(expected)};
+const reports={json.dumps(reports)},expected={json.dumps(expected)},kinds={json.dumps(kinds)};
 for(const [name,value] of Object.entries(reports)){{
-  const html=renderGuidance(value,{{}});
+  const html=renderGuidance(value,{{stop_kind:kinds[name]}});
   const line=(html.match(/<p class="result-guidance">([\\s\\S]*?)<\\/p>/)||[])[1]||'';
   const details=[...(html.match(/<details class="finding-reason">([\\s\\S]*)<\\/details>/)||['',''])[1].matchAll(/<p>([\\s\\S]*?)<\\/p>/g)].map(m=>m[1]);
   const plain=text=>text.replaceAll('&amp;','&').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&quot;','"').replaceAll('&#39;',"'");

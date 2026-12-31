@@ -18,12 +18,14 @@ from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.cli import _print_result, _say, _warn, main
 from giraffe.display_format import display_width, elapsed, number, plain_number, quantity
 from giraffe.models import CHECK_NAMES, CheckResult, RunConfig, RunReport
+from giraffe.run_wire import api_report
+from giraffe.stop_cause import stop_kind_of
 from giraffe.summary_model import build_run_summary, headline_detail, run_headline
 from giraffe.terminal_summary import (Console, ProgressLines, Terminal, aligned_rows, run_header_lines,
                                       summary_lines, wrap)
 from tests.fake_endpoint import FakeEndpoint
-from tests.summary_fixtures import (Stream, baseline_regression_report, check, full_report, render_summary, report,
-                                    with_unavailable_probe)
+from tests.summary_fixtures import (Stream, baseline_regression_report, check, full_report, not_selected, render_summary,
+                                    report, with_unavailable_probe)
 from tests.test_report_export import page_payload
 from tests.test_ux_results import run_render_checks
 
@@ -154,7 +156,7 @@ def test_markdown_does_not_pass_raw_html(tmp_path):
 
 def test_sections_are_ordered_and_separated_by_one_blank_line(monkeypatch):
     value = with_unavailable_probe(report([check("access", "pass"), check("serving", "pass"),
-                                           check("json", "skipped", "Not selected.")], selected=["access", "serving"]))
+                                           not_selected("json")], selected=["access", "serving"]))
     value.observations["targets"]["local"]["serving_telemetry"] = {"snapshots": [{"status": "endpoint_absent"}]}
     text, _ = render_summary(value, monkeypatch=monkeypatch)
     headings = [line for line in text.splitlines() if line and not line.startswith((" ", "PASS"))]
@@ -189,9 +191,8 @@ def test_single_target_has_no_prefixes_and_multiple_targets_get_blocks(monkeypat
 
 @pytest.mark.parametrize("configured", [True, False])
 def test_not_selected_has_one_definition_everywhere(configured, tmp_path, monkeypatch):
-    """Config decides when it lists checks; otherwise the runner's wording does, exactly as the run page does."""
-    skipped = [check("json", "skipped", "Not selected for this run."),
-               check("gpu", "skipped", "Not selected.", required=False)]
+    """The recorded reason code decides, whatever the wording and whether or not the config lists checks."""
+    skipped = [not_selected("json", "Left out of this run."), not_selected("gpu")]
     value = report([check("access", "pass"), *skipped], selected=["access"] if configured else None)
     if not configured:
         del value.manifest["config"]["checks"]
@@ -221,22 +222,73 @@ def test_an_explicitly_selected_skip_stays_a_result_whatever_its_wording(tmp_pat
 def test_unselected_checks_match_the_run_detail_page():
     from giraffe.summary_model import unselected_check
 
-    reports = []
-    for summary in ("Not selected.", "Not selected for this run.", "not selected", "Not selected for this target.",
-                    "Metrics unavailable"):
-        for selected in (None, ["access"], ["access", "gpu"]):
-            value = report([check("access", "pass"), check("gpu", "skipped", summary, required=False)], selected=selected)
+    skipped = {
+        "coded": (not_selected("load"), True),
+        "coded, other wording": (not_selected("load", "Left out of this run."), True),
+        "uncoded": (check("load", "skipped", "Not selected.", metrics={"points": [{"id": "one"}]}), False),
+        "not skipped": (check("load", "inconclusive", "Not selected."), False),
+    }
+    cases = []
+    for name, (row, expected) in skipped.items():
+        for selected in (None, ["access"], ["access", "load"]):
+            value = report([check("access", "pass"), row], selected=selected)
             if selected is None:
                 del value.manifest["config"]["checks"]
-            reports.append(value)
-    cases = [{"report": value.model_dump(mode="json"), "expected": [unselected_check(item, value) for item in value.checks]}
-             for value in reports]
-    assert {tuple(case["expected"]) for case in cases} == {(False, True), (False, False)}
+            assert unselected_check(row) is expected, name
+            assert [check_id for check_id, _ in build_run_summary(value).unselected] == (["load"] if expected else [])
+            cases.append({"name": name, "report": api_report(value), "expected": expected})
     run_render_checks(f"""
 const cases={json.dumps(cases)};
-for(const item of cases)assert.deepEqual(item.report.checks.map(c=>unselectedCheck(c,item.report)),item.expected,
-  JSON.stringify(item.report.checks[1].summary));
+for(const {{name,report,expected}} of cases){{
+  assert.deepEqual(report.checks.map(unselectedCheck),[false,expected],name);
+  const html=detail(report);
+  assert.equal(/<summary>Not selected: Load test/.test(html),expected,name);
+  assert.equal(html.includes('data-check="local:load"'),!expected,name);
+  // Saved analyses offer a selected check that holds saved points, and never an unselected one.
+  report.checks[1]={{...report.checks[1],required:true,metrics:{{points:[{{id:'one'}}]}}}};
+  const listed=report.manifest.config.checks?.includes('load')??true;
+  assert.equal(savedAnalysisChoices().load.length,!expected&&listed?1:0,name);
+  // The recheck API refuses a check missing from the saved selection.
+  report.checks[1]={{...report.checks[1],id:'first_output',status:'pass',reasons:[]}};
+  for(const selected of [['access'],['access','first_output']]){{
+    report.manifest.config.checks=selected;
+    assert.equal('first_output' in savedAnalysisChoices().recheck,selected.includes('first_output'),name);
+  }}
+}}
 """)
+
+
+@pytest.mark.realtime(reason="renders the live and exported pages in a Node subprocess")
+def test_reports_saved_before_check_reasons_keep_their_unselected_checks(tmp_path, capsys):
+    from giraffe.web import create_app
+
+    rows = [check("access", "pass"), check("json", "skipped", "Left out of this run.", required=False),
+            check("scale_down", "skipped", "Not selected for this target.", required=False),
+            check("tools", "skipped", "Not selected."), check("gpu", "inconclusive", "No metrics.", required=False)]
+    value = report(rows, selected=["access", "scale_down"], overall="inconclusive").model_dump(mode="json")
+    for row in value["checks"]:
+        row.pop("reasons", None)
+    folder = tmp_path / "saved"
+    folder.mkdir()
+    (folder / "report.json").write_text(json.dumps(value))
+
+    summary = build_run_summary(RunReport.model_validate(value))
+    assert [check_id for check_id, _ in summary.unselected] == ["json"]
+    junit = tmp_path / "junit.xml"
+    assert main(["report", str(folder), "--html", "--junit", str(junit)]) == 0
+    capsys.readouterr()
+    assert {case.get("name") for case in ET.parse(junit).findall(".//testcase")} == {"access", "scale_down", "tools", "gpu"}
+    client = TestClient(create_app(tmp_path), base_url="http://localhost")
+    live = client.get("/api/runs/saved").json()
+    client.close()
+    pages = json.dumps({"live": live, "exported": page_payload((folder / "report.html").read_text())["detail"]})
+    run_render_checks(f"""
+for(const [name,page] of Object.entries({pages})){{
+  state.detail=page;renderDetail();
+  assert.match(document.querySelector('.check-count').textContent,/^4 checks · 3 need attention · 1 passed/,name);
+  assert.equal(document.querySelector('.checks-not-selected summary').textContent,'Not selected: JSON correctness',name);
+}}
+""", dom=True)
 
 
 def test_optional_measurements_only_when_unavailable(monkeypatch):
@@ -263,7 +315,7 @@ def test_unavailable_metrics_are_one_row_per_reason(monkeypatch):
 
 
 def test_not_selected_lists_ids_and_hint_uses_selected_checks(monkeypatch):
-    value = report([check("access", "pass"), check("json", "skipped", "Not selected."), check("gpu", "skipped", "Not selected.")],
+    value = report([check("access", "pass"), not_selected("json"), not_selected("gpu")],
                    selected=["access"])
     text, _ = render_summary(value, monkeypatch=monkeypatch)
     assert "  JSON correctness (json), GPU metrics (gpu)\n  To add checks, rerun with --checks access,<check id>." in text
@@ -894,11 +946,18 @@ def test_json_output_stays_pure_and_json_progress_is_untouched(tmp_path, capsys)
 
 # --- parity with the run page -------------------------------------------------------------------
 
+def stopped_report(kind, abort_reason):
+    """A stopped run whose saved stop text says nothing reliable about its recorded cause."""
+    return report([check("access", "pass"), check("serving", "inconclusive")], overall="inconclusive",
+                  abort_reason=abort_reason,
+                  observations={"stop_cause": {"kind": kind, "text": abort_reason, "scope": None}})
+
+
 def parity_reports():
     connect = report([check("access", "blocked")], overall="blocked",
                      observations={"summary": "could not connect to local (ConnectError); no checks could run. Check the URL."})
     return [
-        report([check("access", "pass"), check("json", "skipped", "Not selected.")], selected=["access"]),
+        report([check("access", "pass"), not_selected("json")], selected=["access"]),
         report([check("correctness", "fail", metrics={"scored": 5, "correct": 3})], overall="fail"),
         report([check("correctness", "fail")], overall="fail"),
         report([check("correctness", "fail", "An incorrect answer."),
@@ -910,30 +969,35 @@ def parity_reports():
         report([check("access", "inconclusive")], overall="inconclusive"),
         report([check("serving", "blocked")], overall="blocked"),
         report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user"),
-        report([check("access", "pass")], abort_reason="maximum run duration reached"),
-        report([check("access", "pass")], abort_reason="run cancelled"),
+        report([check("access", "pass")], overall="inconclusive", abort_reason="maximum run duration reached"),
+        report([check("access", "pass")], overall="inconclusive", abort_reason="run cancelled"),
+        stopped_report("user", "Interrupted at the operator's request."),
+        stopped_report("user", "Giraffe stopped before this run finished; 3 requests recorded."),
+        stopped_report("duration", "cancelled by user"),
+        stopped_report("memory", "cancelled by user"),
+        report([check("access", "pass"), check("serving", "blocked")], overall="inconclusive",
+               abort_reason="memory limit reached (over 4096 MiB)", observations={
+                   "stop_cause": {"kind": "memory", "text": "memory limit reached (over 4096 MiB)", "scope": None},
+                   "resources": {"memory_interrupted_checks": [{"target": "local", "id": "serving"}]}}),
         baseline_regression_report(),
         report([check("access", "pass")], overall="inconclusive", baseline={"status": "inconclusive"}),
         report([check("access", "pass"), check("serving", "skipped")], selected=["access", "serving"], overall="inconclusive"),
-        report([check("access", "skipped"), check("serving", "skipped")], selected=["access", "serving"], overall="inconclusive"),
+        report([check("access", "skipped"), check("serving", "skipped")], selected=["access", "serving"], overall="skipped"),
         report([], overall="inconclusive"),
         connect,
-        report([check("access", "pass", required=False), check("serving", "inconclusive", required=False)]),
+        report([check("access", "pass", required=False), check("serving", "inconclusive", required=False)], overall="inconclusive"),
     ]
 
 
 def test_headline_matches_the_run_detail_page():
-    from giraffe.run_wire import api_report
-
-    cases = [{"wire": api_report(value), "legacy": value.model_dump(mode="json"),
-              "headline": run_headline(value), "detail": headline_detail(value)} for value in parity_reports()]
+    cases = [{"wire": api_report(value), "headline": run_headline(value), "detail": headline_detail(value)}
+             for value in parity_reports()]
     assert len({case["headline"] for case in cases}) >= 10
     run_render_checks(f"""
 const cases={json.dumps(cases)};
 for(const item of cases){{
   assert.equal(mainFinding(item.wire),item.headline);
   assert.equal(headlineDetail(item.wire),item.detail);
-  assert.equal(mainFinding(item.legacy),item.headline);
 }}
 const wire=cases.find(item=>item.detail).wire;
 assert.notEqual(headlineDetail(wire),'');
@@ -941,6 +1005,7 @@ assert.equal(headlineDetail({{...wire,finding:{{...wire.finding,detail:''}}}}),'
 """)
 
 
+@pytest.mark.realtime(reason="renders the live and exported pages in a Node subprocess")
 @pytest.mark.parametrize("value", parity_reports(), ids=lambda value: run_headline(value))
 def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypatch, capsys):
     from giraffe.web import create_app
@@ -961,7 +1026,7 @@ def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypa
                       "--summary-md", str(markdown), "--junit", str(junit)])
     compact = json.loads(capsys.readouterr().out)
     expected_exit = states.EXIT_CODE_BLOCKED if any(
-        check.required and check.status == "blocked" for check in value.checks) else 0
+        check.required and check.status == "blocked" for check in value.checks) else 2 if value.overall == "skipped" else 0
     assert exit_code == compact["exit_code"] == expected_exit
     assert compact["run_id"] == value.run_id and compact["outcome"] == value.overall
     assert compact.get("abort_reason") == value.abort_reason
@@ -976,7 +1041,8 @@ def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypa
     response = client.get(f"/api/runs/{folder.name}")
     client.close()
     assert response.status_code == 200, response.text
-    wire = response.json()["report"]
+    live = response.json()
+    wire = live["report"]
     assert wire["run_id"] == saved.run_id and wire["overall"] == saved.overall
     assert wire["abort_reason"] == value.abort_reason
     heading, detail = run_headline(value), headline_detail(value)
@@ -985,7 +1051,8 @@ def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypa
     assert [(row["target"], row["id"], row["status"], row["summary"]) for row in wire["checks"]] == [
         (row.target, row.id, row.status, row.summary) for row in saved.checks]
 
-    embedded = page_payload(standalone)["detail"]["report"]
+    exported = page_payload(standalone)["detail"]
+    embedded = exported["report"]
     for key in ("run_id", "finding", "checks", "overall", "abort_reason", "request_counts", "comparison_summary"):
         assert embedded[key] == wire[key], key
     fallback = standalone.split('<noscript><main class="export-noscript">', 1)[1]
@@ -1004,7 +1071,21 @@ def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypa
     assert "Requests: not recorded for this report" in terminal and "Requests: not recorded for this report" in md
 
     comparison = wire["comparison_summary"]
-    if comparison["comparison_status"] != "absent":
+    pages = json.dumps({"live": live, "exported": exported})
+    run_render_checks(f"""
+const heading={json.dumps(heading)},detailLine={json.dumps(detail)},acceptance={json.dumps(comparison["current_acceptance"])};
+for(const [name,page] of Object.entries({pages})){{
+  state.detail=page;renderDetail();
+  const shown=document.querySelector('.result-heading');
+  assert.deepEqual(shown.getAttribute('class').split(' ').filter(value=>!['page-heading','result-heading','is-entering'].includes(value)),[acceptance],name);
+  assert.equal(shown.querySelector('h1').textContent,heading,name);
+  if(detailLine)assert.equal(shown.querySelector('.result-guidance').textContent,detailLine,name);
+  if(heading==='Stopped by you')assert.equal(shown.querySelector('.result-guidance').textContent,'Partial results below.',name);
+}}
+""", dom=True)
+    if comparison["comparison_status"] == "absent":
+        assert comparison["current_acceptance"] == compact["outcome"]
+    else:
         from giraffe.summary_text import comparison_verdict_label
 
         label = comparison_verdict_label(comparison["comparison_status"])
@@ -1028,7 +1109,8 @@ def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypa
         prop = suites.find(f".//testsuite[@name='{row.target}']/properties/property[@name='requests.available']")
         assert prop.get("value") == "false"
 
-    if value.abort_reason and value.abort_reason != "cancelled by user":
+    assert (heading == "Stopped by you") == (stop_kind_of(value) == states.STOP_KIND_USER)
+    if value.abort_reason and stop_kind_of(value) != states.STOP_KIND_USER:
         assert value.abort_reason.casefold() in " ".join(terminal.split()).casefold()
         assert value.abort_reason.casefold() in md.casefold()
 
@@ -1289,7 +1371,7 @@ def test_punctuation_touching_a_command_stays_attached():
 
 def test_rerun_hint_keeps_its_checks_command_whole_at_60_columns(tmp_path, monkeypatch):
     value = report([check("access", "pass"), check("serving", "pass"), check("correctness", "pass"),
-                    check("first_output", "pass"), check("json", "skipped", "Not selected.")],
+                    check("first_output", "pass"), not_selected("json")],
                    selected=["access", "serving", "correctness", "first_output"])
     command = "--checks access,serving,correctness,first_output,<check id>"
     text, _ = render_summary(value, monkeypatch=monkeypatch, width=60)

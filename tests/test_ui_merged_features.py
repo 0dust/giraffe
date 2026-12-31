@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from giraffe.run_wire import api_report
 from tests.test_reporting_merged_features import (
     LAUNCH_EVIDENCE_CASES,
     deployment_comparison,
@@ -16,7 +17,7 @@ from tests.test_ux_results import run_render_checks
 
 @pytest.mark.parametrize("confounded", [False, True])
 def test_baseline_explains_deployment_changes_outside_diagnostics(confounded):
-    value = deployment_comparison(confounded=confounded).model_dump(mode='json')
+    value = api_report(deployment_comparison(confounded=confounded))
     run_render_checks('const value=' + json.dumps(value) + ';const confounded=' + json.dumps(confounded) + r''';
 detail(value);
 $('#report-baseline-reference').open=true;
@@ -39,7 +40,7 @@ assert.match(section.textContent,/not evidence of causality/);
 def test_launch_setting_details_are_visible_beside_the_comparison(mode):
     from tests.test_reporting_merged_features import launch_setting_comparison
 
-    value = launch_setting_comparison(mode).model_dump(mode="json")
+    value = api_report(launch_setting_comparison(mode))
     run_render_checks("const value=" + json.dumps(value) + ";const mode=" + json.dumps(mode) + r''';
 detail(value);
 $('#report-baseline-reference').open=true;
@@ -64,7 +65,7 @@ if(mode==='whole'||mode==='legacy'){
 @pytest.mark.parametrize("mode", LAUNCH_EVIDENCE_CASES)
 async def test_saved_launch_evidence_controls_app_deployment_summary(tmp_path, mode):
     redacted, confounded = LAUNCH_EVIDENCE_CASES[mode]
-    value = (await saved_launch_evidence_comparison(tmp_path, mode)).model_dump(mode="json")
+    value = api_report(await saved_launch_evidence_comparison(tmp_path, mode))
     run_render_checks(
         "const value=" + json.dumps(value) + "; const redacted=" + json.dumps(redacted)
         + "; const confounded=" + json.dumps(confounded) + r''';
@@ -84,7 +85,7 @@ if(redacted){
 
 
 def test_speculative_metrics_remain_in_active_performance_panel_after_checks():
-    value = saved_report(partial=True).model_dump(mode='json')
+    value = api_report(saved_report(partial=True))
     run_render_checks('const value=' + json.dumps(value) + r''';
 detail(value);
 assert(!$('#report-results').hidden);assert($('#report-performance').hidden);
@@ -100,7 +101,7 @@ assert.match(server.textContent,/zero-based/);
 
 
 def test_series_limited_gpu_failure_remains_in_findings_check_and_performance():
-    value = gpu_series_limited_report().model_dump(mode='json')
+    value = api_report(gpu_series_limited_report())
     run_render_checks('const value=' + json.dumps(value) + r''';
 detail(value);
 assert.match($('#failing-requests').textContent,/GPU 7: XID changed during observation \(value 79.0\)/);

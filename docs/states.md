@@ -21,6 +21,9 @@ Where you see it: `report.json` `overall` and `checks[].status`, CLI JSON `outco
 | `4` | Usage or configuration error |
 | `130` | Cancelled (Ctrl+C) |
 
+- When nothing failed, blocked or stopped the run, the verdict is `skipped` if every required check was skipped and
+  `inconclusive` if only some were: a required check that did not run is missing evidence. Checks the run did not
+  select are not required.
 - A `skipped` overall verdict exits 2.
 - Exit 3 wins over the verdict when a required check is blocked or a target had a client error, so `outcome` can be `fail` with exit code 3.
 - A guard can block a valid configuration before the suite starts; no run report is written. The CLI JSON
@@ -1083,4 +1086,4 @@ and at close. Recovery uses the last complete snapshot of each: request counts
 are marked `complete: false`, or `available: false` when no counts snapshot was
 recorded; the stop cause retains its raw kind, text and scope.
 An interrupted run's request counts are never marked `complete: true`, even when the live counters were exact; the server keeps them available but marks them `complete: false`.
-Run-level KPI explanations classify the stop from the recorded `stop_cause` kind, falling back to stop text only for reports that carry none.
+Run-level KPI explanations classify the stop from the recorded `stop_cause` kind, falling back to recorded limits and limit stop text for reports that carry none. A user stop is read only from the recorded kind.

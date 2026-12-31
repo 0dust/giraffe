@@ -21,7 +21,7 @@ assert(!html.includes('Network and access'));
 def test_a_selected_check_that_was_skipped_shows_its_recorded_reason():
     run_render_checks(r'''
 const value=report([check('correctness','blocked',{summary:'Model unavailable.'}),check('load','skipped',{required:false,summary:'Request budget exhausted.'}),
-                    check('json','skipped',{required:false,summary:'Not selected.'})],{overall:'inconclusive'});
+                    notSelected('json')],{overall:'inconclusive'});
 value.manifest.config.checks=['correctness','load'];
 detail(value);
 const html=renderCheck(value.checks[1],value);

@@ -1192,79 +1192,14 @@ function renderPackResults(pack) {
   return `<div class="traffic-summary"><h3>Request-pack answers by pass</h3><p class="hint">Missing scored completions are insufficient evidence.</p>${pack.control_status?`<p>${escape(first)} ${badge(pack.control_status)}</p>`:''}</div><div class="metric-table"><table><thead><tr><th>Case</th><th>${escape(first)}</th><th>${escape(repeat)}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 function reportConfig(report){return report?.manifest?.config || source.detail?.config || {};}
-const issueOrder=['fail','blocked','inconclusive'],attentionOrder=[...issueOrder,'not finished'];
-// Why the run stopped, in a few words (stop_label in summary_model.py); the full reason stays in Details.
-const stopLabels={user:'stopped by you',shutdown:'shut down',cancelled:'run cancelled',duration:'time limit reached',request_budget:'request limit reached',error_threshold:'error limit reached',rate_limit:'rate limit reached',endpoints_unresponsive:'endpoint stopped responding',memory:'memory limit reached'};
-const stopReasonKinds={'cancelled by user':'user','server shut down':'shutdown','run cancelled':'cancelled','maximum run duration reached':'duration','maximum request budget reached':'request_budget','error threshold reached':'error_threshold','rate limit threshold reached':'rate_limit'};
-function stopLabel(report){return stopLabels[report.observations?.stop_cause?.kind||stopReasonKinds[report.abort_reason]]||'run stopped';}
-const stoppedReasonCodes=['unfinished','cancelled','run_stopped','budget_limited','time_limited'];
-// Inconclusive only because the run stopped before it finished (unfinished_by_stop in summary_model.py).
-function unfinishedByStop(check,report){return Boolean(report.abort_reason)&&check.status==='inconclusive'&&stoppedReasonCodes.includes(check.metrics?.reason_code);}
-// [group, check] for every check keeping the run from passing, failed first (_attention in summary_model.py).
-function attention(report) {
-  const rows=[];
-  for(const check of report.checks){
-    if(check.id==='baseline')continue;
-    if(check.status==='fail')rows.push(['fail',check]);
-    else if(check.required!==false&&issueOrder.includes(check.status))rows.push([unfinishedByStop(check,report)?'not finished':check.status,check]);
-  }
-  return rows.map((row,index)=>({row,index})).sort((a,b)=>attentionOrder.indexOf(a.row[0])-attentionOrder.indexOf(b.row[0])||a.index-b.index).map(item=>item.row);
-}
-// Checks that ran and need attention (run_issues in summary_model.py).
-function runIssues(report){return attention(report).filter(([group])=>group!=='not finished').map(([,check])=>check);}
-function issueCounts(rows) {
-  const parts=[];
-  for(const group of attentionOrder){const count=rows.filter(([g])=>g===group).length,word=group==='fail'?'failed':group;if(count)parts.push(parts.length?`${count} ${word}`:`${count} ${count===1?'check':'checks'} ${word}`);}
-  return parts.join(', ');
-}
-function correctCount(check){const m=check.metrics||{};return m.scored&&Number.isFinite(m.correct)&&m.correct<m.scored?`${m.correct} of ${m.scored} correct`:'';}
+const issueOrder=['fail','blocked','inconclusive'];
 function checkName(check){return checkGuide[check.id]?.name || check.title;}
 function multiTarget(report){const configured=(reportConfig(report).targets||[]).map(t=>t?.name).filter(Boolean);return (configured.length?configured:[...new Set(report.checks.map(c=>c.target))]).length>1;}
-function namedCheck(check,report){return `${multiTarget(report)?`${check.target} · `:''}${checkName(check)}`;}
-function countedRows(report){const rows=attention(report);if(!rows.some(([group])=>group!=='not finished'))return null;if(report.abort_reason&&!rows.some(([group])=>group==='fail'))return null;return rows.length>1?rows:null;}
-const connectionSummary=summary=>/could not connect|no checks could run/i.test(summary);
-// The run-detail headline speaks for the whole run (run_headline in summary_model.py).
-function mainFinding(report) {
-  if(userStopped(report))return 'Stopped by you';
-  if(!activeState(source.detail)&&typeof report.finding?.headline==='string')return report.finding.headline;
-  if(report.abort_reason==='run cancelled')return 'Stopped';
-  const summary=reportSummary(report);if(connectionSummary(summary))return shortReason(summary).summary;
-  const checks=report.checks.filter(c=>c.id!=='baseline');
-  if(!checks.length)return 'No checks ran';
-  const rows=countedRows(report);if(rows)return issueCounts(rows);
-  const only=runIssues(report)[0];
-  if(only&&(only.status==='fail'||!report.abort_reason)){
-    if(only.status==='fail'){const correct=correctCount(only);return correct?`${namedCheck(only,report)}: ${correct}`:`${namedCheck(only,report)} failed`;}
-    return `${namedCheck(only,report)} is ${only.status}`;
-  }
-  if(report.abort_reason)return 'Run stopped with partial results';
-  if(report.baseline?.status==='fail')return 'A material regression was detected';
-  if(checks.some(c=>c.required!==false&&c.status==='skipped'&&!unselectedCheck(c,report)))return 'Some selected checks did not run';
-  if(checks.length&&checks.every(c=>c.status==='skipped'))return 'No checks ran';
-  if((report.baseline?.acceptance?.current||report.overall)==='pass')return 'Selected acceptance checks passed';
-  return 'Review the recorded acceptance results';
-}
-// Names the checks a counted or stopped-run headline is about (headline_detail in summary_model.py).
-function headlineDetail(report) {
-  if(userStopped(report))return '';
-  if(!activeState(source.detail)&&typeof report.finding?.detail==='string')return report.finding.detail;
-  if(report.abort_reason==='run cancelled'||connectionSummary(reportSummary(report)))return '';
-  const rows=countedRows(report)||(report.abort_reason&&!runIssues(report).some(c=>c.status==='fail')?attention(report):[]);
-  return attentionOrder.map(group=>{
-    const names=rows.filter(([g])=>g===group).map(([,c])=>{const correct=correctCount(c);return `${namedCheck(c,report)}${correct?` (${correct})`:''}`;});
-    const label=group==='fail'?'Failed':group==='not finished'?`Not finished (${stopLabel(report)})`:group[0].toUpperCase()+group.slice(1);
-    return names.length?`${label}: ${names.join(', ')}`:'';
-  }).filter(Boolean).join(' · ');
-}
-function unselectedCheck(check,report) {
-  if(check.status!=='skipped')return false;
-  const configured=reportConfig(report).checks;
-  return Array.isArray(configured)?!configured.includes(check.id):/^Not selected(?: for this run)?\.?$/i.test(check.summary || '');
-}
-function userStopped(report) {
-  const detail=source.detail || {};
-  return [report?.abort_reason,detail.abort_reason,detail.progress?.abort_reason].some(reason=>typeof reason==='string'&&/^cancel(?:l)?ed by user$/i.test(reason));
-}
+// Python decides the headline, the line under it, the stop cause and the selection; the page reads them.
+function mainFinding(report){return report.finding.headline;}
+function headlineDetail(report){return report.finding.detail;}
+function unselectedCheck(check){return check.status==='skipped'&&Boolean(check.reasons?.some(reason=>reason.code==='not_selected'));}
+function userStopped(detail){return detail.stop_kind==='user';}
 function bestKnownCounts(report,detail=source.detail) {
   for(const source of [report?.observations?.request_counts,detail?.summary?.request_counts,detail?.progress?.request_counts]){
     const counts=knownCounts(source);if(counts)return counts;
@@ -1276,10 +1211,10 @@ function countedRequests(report,detail=source.detail) {
 }
 function resultGuidance(report) {
   const checks=report.checks.filter(check=>check.id!=='baseline');
-  if(!report.baseline&&report.overall==='pass'&&checks.some(check=>check.status==='pass')&&checks.every(check=>check.status==='pass'||unselectedCheck(check,report)))return 'The recorded checks met their configured limits. Save a baseline to compare your next change. This result applies to the endpoint and traffic tested here.';
+  if(!report.baseline&&report.overall==='pass'&&checks.some(check=>check.status==='pass')&&checks.every(check=>check.status==='pass'||unselectedCheck(check)))return 'The recorded checks met their configured limits. Save a baseline to compare your next change. This result applies to the endpoint and traffic tested here.';
   return '';
 }
-function keyMetric(check,report){if(check.status==='skipped')return report&&unselectedCheck(check,report)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {},cancel=m.cancellation_results;if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='prefill'&&Array.isArray(m.prefill?.lengths)&&m.prefill.lengths.length)return `${number(m.prefill.lengths.filter(entry=>entry?.conditions?.cold?.state==='measured').length)} / ${number(m.prefill.lengths.length)} lengths measured`;if(check.id==='cancellation'&&cancel?.server_stopped&&cancel.answer?.grading_version===2&&cancel.answer.label)return `Server stopped: ${human(cancel.server_stopped.status)} · Follow-up answer: ${cancel.answer.label}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
+function keyMetric(check){if(check.status==='skipped')return unselectedCheck(check)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {},cancel=m.cancellation_results;if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='prefill'&&Array.isArray(m.prefill?.lengths)&&m.prefill.lengths.length)return `${number(m.prefill.lengths.filter(entry=>entry?.conditions?.cold?.state==='measured').length)} / ${number(m.prefill.lengths.length)} lengths measured`;if(check.id==='cancellation'&&cancel?.server_stopped&&cancel.answer?.grading_version===2&&cancel.answer.label)return `Server stopped: ${human(cancel.server_stopped.status)} · Follow-up answer: ${cancel.answer.label}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
 function timingFailureReason(record,check,report,violations) {
   if(!violations.has(record.id))return '';
   if(check.status==='pass')return 'Over configured limit';
@@ -1292,7 +1227,7 @@ function timingFailureReason(record,check,report,violations) {
   return reasons.length?`Too slow: ${reasons.join(' · ')}`:`Timing limit exceeded: ${shortReason(check.summary).summary}`;
 }
 function inlineAnswerRequests(check,report) {
-  if(check.status==='pass'||unselectedCheck(check,report))return [];
+  if(check.status==='pass'||unselectedCheck(check))return [];
   const records=findingRequests(check,report);
   if(check.reasons?.some(reason=>reason.code==='near_limit_recall_missed')){
     const exampleId=check.metrics?.near_limit_miss_example?.request_id;
@@ -1458,7 +1393,7 @@ function renderCheck(check,report) {
   const extras=Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill','reply_overlap'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
   return `<div class="check-detail-head"><div class="check-detail-heading"><h2>${escape(checkGuide[check.id]?.name || check.title)}</h2>${badge(check.status)}</div><p>${escape(check.summary)}</p>${!check.required?'<p class="hint">Optional check</p>':''}</div>
   ${check.id==='cancellation'&&check.status!=='skipped'?renderCancellationResults(m):''}
-  ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(['prefill','placement'].includes(check.id)?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
+  ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(['prefill','placement'].includes(check.id)?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
   ${check.id==='cancellation'&&m.backend_cancellation?.attempted>0?`<div class="notice" style="margin:20px 24px 0">${escape(m.backend_cancellation.summary)}${m.backend_cancellation.followup_summary?` ${escape(m.backend_cancellation.followup_summary)}`:''} Physical device memory reclamation is not measured.</div>`:''}
   ${check.id==='recovery'?`<div class="notice" style="margin:20px 24px 0">Sustained traffic was configured for ${number(config.sustained_seconds,1)} seconds. Results describe this bounded observation period.</div>`:''}
   ${m.logprobs?renderLogprobResults(m.logprobs):''}
@@ -1477,7 +1412,7 @@ function savedComparisonBaseline(baseline) {
   const matches=baseline?.run_id?saved.filter(item=>item.run_id===baseline.run_id):[];
   return matches.length===1?matches[0]:null;
 }
-function renderBaselineSummary(report,absolute) {
+function renderBaselineSummary(report) {
   const summary=report.comparison_summary,baseline=report.baseline;
   const status=summary?.comparison_status||(baseline?baseline.status||'inconclusive':'absent');
   const verdict=({pass:'No material regression',fail:'Regression detected',inconclusive:'Inconclusive',absent:'No baseline selected'})[status]||'Not recorded';
@@ -1512,7 +1447,7 @@ function renderBaselineSummary(report,absolute) {
   return `<section class="comparison-summary" aria-labelledby="comparison-summary-title">
     <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',explanation.join(' '))}</h2>
     ${status==='inconclusive'?explanation.map(text=>`<p class="comparison-summary-reason">${escape(text)}</p>`).join(''):''}
-    <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||baseline?.acceptance?.current||absolute))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
+    <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
     ${summary?.improvement?`<p class="comparison-summary-reason">${escape(summary.improvement)} ${infoHelp('comparison-summary-improvement','Improvement','Named when the whole 95% interval is better by at least the regression threshold. It compares the responses in these two runs, does not show that the gain will repeat, and does not change the comparison verdict.')}</p>`:''}
     <div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div>
     ${changes}<div class="comparison-summary-actions">${fallback||link('comparison','Open full comparison')}</div></section>`;
@@ -1898,13 +1833,14 @@ function focusMosaicStart() {
 // Keeping applies to run folders: a page without a keepRun action (a report file on its own) offers none.
 function keepButton() {if(!actions.keepRun)return '';return `<button type="button" class="button small" data-action="keep-run"${source.keepPending(source.detail.id)?' disabled aria-busy="true"':''} aria-pressed="${Boolean(source.detail.kept)}">${source.detail.kept?'Kept — protected from cleanup':'Keep run'}</button>`;}
 function renderGuidance(report,detail) {
-  if(userStopped(report)){
+  if(userStopped(detail)){
     const counted=countedRequests(report,detail),planned=source.plannedRequests(detail);
     if(counted==null)return '<p class="result-guidance">Partial results below.</p>';
     return `<p class="result-guidance">${planned==null?`${number(counted)} requests counted`:`${number(counted)} of ${number(planned)} planned requests counted`}. Partial results below.</p>`;
   }
   // Under the headline, the same thing the headline is about: the checks it counts, or the one it names.
-  const named=headlineDetail(report),reason=runIssues(report)[0];
+  const named=headlineDetail(report);
+  const [reason]=report.checks.filter(c=>c.id!=='baseline'&&(c.status==='fail'||c.required!==false&&issueOrder.includes(c.status))).sort((a,b)=>issueOrder.indexOf(a.status)-issueOrder.indexOf(b.status));
   const raw=named || reportSummary(report) || report.abort_reason || reason?.summary || resultGuidance(report),text=named?{summary:named,rest:''}:shortReason(raw);
   const stopped=Object.entries(report.observations?.target_abort_reasons||{}).filter(([,item])=>typeof item==='string'&&item&&item!==report.abort_reason).map(([target,item])=>`Target stopped: ${target} — ${item}`);
   const savedSummary=named?reportSummary(report):'';
@@ -2359,17 +2295,14 @@ function renderStartingGpuMemory(report) {
 function renderReport() {
   const d=source.detail,report=d.report;
   const config=reportConfig(report),checks=report.checks.filter(c=>c.id!=='baseline');
-  const required=checks.filter(c=>c.required);
-  const memoryInterrupted=report.observations?.resources?.memory_interrupted_checks || [];
-  const requiredMemoryInterrupted=required.some(c=>memoryInterrupted.some(item=>item.target===c.target&&item.id===c.id));
-  const absolute=d.state===RUN.ERROR?'error':checks.some(c=>c.status==='fail')?'fail':requiredMemoryInterrupted?'inconclusive':required.some(c=>c.status==='blocked')?'blocked':report.abort_reason||!required.length||required.some(c=>c.status==='inconclusive')||required.some(c=>c.status==='skipped'&&!unselectedCheck(c,report))?'inconclusive':required.every(c=>c.status==='skipped')?'skipped':'pass';
-  const completePass=d.state===RUN.COMPLETED&&!report.abort_reason&&report.overall==='pass'&&checks.some(c=>c.status==='pass')&&checks.every(c=>c.status==='pass'||c.required===false&&c.status==='inconclusive'||unselectedCheck(c,report));
+  const absolute=d.state===RUN.ERROR?'error':report.comparison_summary.current_acceptance;
+  const completePass=d.state===RUN.COMPLETED&&!report.abort_reason&&report.overall==='pass'&&checks.some(c=>c.status==='pass')&&checks.every(c=>c.status==='pass'||c.required===false&&c.status==='inconclusive'||unselectedCheck(c));
   const savedBaseline=(source.baselines || []).find(item=>item.run_id===d.id);
   const entering=viewState.enteredRun!==d.id;viewState.enteredRun=d.id;
   const compareButton=d.state===RUN.COMPLETED?`<button class="button" data-action="compare-saved">${report.baseline?'Change baseline':'Compare with baseline'}</button>`:'';
   env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
   ${renderStartingGpuMemory(report)}
-  ${renderBaselineSummary(report,absolute)}
+  ${renderBaselineSummary(report)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
   ${renderResponseWarnings(report.response_warning_summary)}
   ${actions.renderSavedAnalysis?.()||''}
@@ -2384,8 +2317,8 @@ function renderReport() {
   syncAllRequestsFilter();syncPerformanceSelection();syncComparisonFilters();refreshConditionDialog();loadFindingEvidence();
 }
 function renderChecks(report) {
-  const checks=report.checks.filter(c=>c.id!=='baseline'),unselected=checks.filter(c=>unselectedCheck(c,report));
-  const selected=checks.filter(c=>!unselectedCheck(c,report)).map(c=>inProgress(c.status)&&!activeState(source.detail)?{...c,status:'inconclusive'}:c).sort((a,b)=>(order[a.status]??5)-(order[b.status]??5));
+  const checks=report.checks.filter(c=>c.id!=='baseline'),unselected=checks.filter(c=>unselectedCheck(c));
+  const selected=checks.filter(c=>!unselectedCheck(c)).map(c=>inProgress(c.status)&&!activeState(source.detail)?{...c,status:'inconclusive'}:c).sort((a,b)=>(order[a.status]??5)-(order[b.status]??5));
   const attention=selected.filter(c=>c.status!=='pass'),passed=selected.filter(c=>c.status==='pass');
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
@@ -2759,5 +2692,5 @@ function handleDialogCancel(event) {
   if(event.target.id==='request-dialog'){event.preventDefault();closeRequestEvidence();return true;}
   return false;
 }
-return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,headlineDetail,runIssues,unfinishedByStop,stopLabel,sameValueAs,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderServerErrors,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,resetPerformance,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
+return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,headlineDetail,sameValueAs,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderServerErrors,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,resetPerformance,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
 }

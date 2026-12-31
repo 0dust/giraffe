@@ -49,6 +49,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .prefill import saved_settings as _prefill_settings
 from .stats import median, percentile
+from .stop_cause import stop_kind_of
 from .run_files import is_link, replace_run_file
 from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version,
                       fsync_directory, is_baseline_path, journal_intact, open_run_file,
@@ -487,7 +488,7 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         gateway_deadline = (run.abort_reason == states.STOP_MAX_DURATION
                             and "max_duration_seconds" in run.limits_reached
                             and "max_duration_seconds" not in limits)
-        gateway_user_stop = (run.abort_reason in states.STOP_REQUEST_REASONS
+        gateway_user_stop = (stop_kind_of(run) in {states.STOP_KIND_USER, states.STOP_KIND_SHUTDOWN}
                              and run.observations.get("user_stop_scope") == "gateway"
                              and _mixed_gateway_run(run))
         return run.observations.get("target_abort_reasons") or (

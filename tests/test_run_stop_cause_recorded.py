@@ -1,4 +1,4 @@
-"""Run-level stop explanations follow the recorded stop cause, with text rules only as the legacy fallback."""
+"""Run-level stop explanations follow the recorded stop cause, never stop text for a user stop."""
 import pytest
 
 from giraffe import states
@@ -47,8 +47,9 @@ def test_target_abort_stays_target_scoped_under_a_recorded_cause():
     assert code(report("user", target_abort_reasons={"a": "unreachable"}), "a") == "user_stop"
 
 
-def test_reports_without_a_recorded_cause_keep_text_classification():
-    assert code(report(abort_reason=states.STOP_CANCELLED_BY_USER)) == "user_stop"
+def test_reports_without_a_recorded_cause_classify_limits_but_never_a_user_stop():
+    assert code(report(abort_reason=states.STOP_CANCELLED_BY_USER)) is None
+    assert code(report(abort_reason=states.STOP_RUN_CANCELLED, user_stop_scope="gateway")) is None
     assert code(report(abort_reason=states.STOP_MAX_DURATION)) == "max_duration"
     assert code(report(request_limit_scopes=["a"])) == "request_budget"
     assert code(report(abort_reason=FREE_TEXT)) is None

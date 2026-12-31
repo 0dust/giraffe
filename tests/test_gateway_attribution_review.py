@@ -2256,7 +2256,9 @@ def test_requested_stop_preserves_only_shared_work_completed_before_gateway_phas
             attribution = next(check for check in current.checks if check.id == "gateway_attribution")
             assert attribution.status == "inconclusive" and attribution.metrics["matched_requests"] == 0
             assert all(check.status == "pass" for check in current.checks if check.id == "serving")
-        for report, previous in ((current, baseline), (baseline, current)):
+        # The recorded cause and scope decide, whatever the saved stop text says.
+        reworded = current.model_copy(update={"abort_reason": "Reworded stop."})
+        for report, previous in ((current, baseline), (baseline, current), (reworded, baseline)):
             compared = compare_baseline(report, previous).baseline
             assert len(compared["targets"]) == targets
             for target in compared["targets"]:

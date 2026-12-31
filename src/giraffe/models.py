@@ -20,7 +20,7 @@ from pydantic_core import PydanticCustomError
 from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
-from . import __version__, states
+from . import __version__, reason_codes as rc, states
 from .message_content import accepted_content, image_count, images_omitted, without_images
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
@@ -3387,6 +3387,18 @@ class RunReport(PersistedModel):
         return report
 
     @model_validator(mode="after")
+    def label_unselected_checks(self):
+        """Schema 8 reports saved before check reasons record the selection only in their configured check list."""
+        config = self.manifest.get("config")
+        selected = config.get("checks") if isinstance(config, dict) else None
+        if isinstance(selected, list):
+            for index, check in enumerate(self.checks):
+                if check.status == "skipped" and not check.required and not check.reasons and check.id not in selected:
+                    # Another report can hold the same row under a different selection.
+                    self.checks[index] = check.model_copy(update={"reasons": [rc.reason("not_selected")]})
+        return self
+
+    @model_validator(mode="after")
     def aggregate_performance(self, info: ValidationInfo):
         from .performance import PERFORMANCE_SCHEMA
 
@@ -3485,4 +3497,6 @@ def overall_status(checks: list[CheckResult], abort_reason: str | None = None, *
         return "inconclusive"
     if all(check.status == "skipped" for check in required):
         return "skipped"
+    if any(check.status == "skipped" for check in required):
+        return "inconclusive"
     return "pass"

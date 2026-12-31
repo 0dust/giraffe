@@ -12,6 +12,7 @@ import sys
 import httpx
 import pytest
 
+from giraffe import reason_codes as rc
 from giraffe.cli import _print_result, _run, configuration, main, parser
 from giraffe.models import CheckResult, RunConfig, RunReport
 from tests.test_connection import endpoint
@@ -127,7 +128,9 @@ def test_final_block_starts_with_verdict_collapses_unselected_and_gates_ram(outc
                                   summary="First output\nexceeded its limit."))
     for target in ("local", "second"):
         for check in ("json", "cancellation"):
-            checks.append(CheckResult(id=check, target=target, title=check, status="skipped", summary="Not selected." if target == "local" else "Not selected for this run."))
+            checks.append(CheckResult(id=check, target=target, title=check, status="skipped", required=False,
+                                      summary="Not selected." if target == "local" else "Not selected for this run.",
+                                      reasons=[rc.reason("not_selected")]))
     value = report(checks=checks)
     value.manifest = {"config": {"checks": ["access", "first_output"]}}
     value.overall = outcome

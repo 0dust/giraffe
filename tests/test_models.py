@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from giraffe.models import CheckResult, RunConfig, Target, TrafficConfig, TrafficMix, overall_status
+from giraffe.models import CheckResult, RunConfig, RunReport, Target, TrafficConfig, TrafficMix, overall_status
 
 
 def test_bounds_and_target_names_are_checked_before_traffic():
@@ -24,6 +24,33 @@ def test_optional_missing_telemetry_does_not_block_api_checks():
     serving = CheckResult(id="serving", target="local", title="Serving", status="pass", summary="Valid completion")
     gpu = CheckResult(id="gpu", target="local", title="GPU", status="inconclusive", required=False, summary="No metrics")
     assert overall_status([serving, gpu]) == "pass"
+
+
+def test_labelling_an_unselected_check_leaves_a_report_sharing_the_row_alone():
+    def report(selected, checks):
+        return RunReport(run_id="run", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": {"checks": selected}}, checks=checks)
+
+    row = CheckResult(id="scale_down", target="t", title="Scale down", status="skipped", required=False, summary="Other target.")
+    listed = report(["serving", "scale_down"], [row])
+    unlisted = report(["serving"], list(listed.checks))
+    assert [reason.code for reason in unlisted.checks[0].reasons] == ["not_selected"]
+    assert row.reasons == listed.checks[0].reasons == []
+
+
+def test_a_required_check_that_did_not_run_withholds_a_pass():
+    def checks(*rows):
+        return [CheckResult(id=f"check-{index}", target="t", title="Check", status=status, summary="", required=required)
+                for index, (status, required) in enumerate(rows)]
+
+    passed, skipped, optional = ("pass", True), ("skipped", True), ("skipped", False)
+    assert overall_status(checks(passed, skipped)) == "inconclusive"
+    assert overall_status(checks(skipped, skipped)) == "skipped"
+    assert overall_status(checks(passed, optional)) == "pass"
+    assert overall_status(checks(passed, skipped, ("fail", False))) == "fail"
+    assert overall_status(checks(passed, skipped, ("blocked", True))) == "blocked"
+    assert overall_status(checks(skipped, ("blocked", True)), memory_limit_interrupted=True) == "inconclusive"
+    assert overall_status(checks(skipped, skipped), "cancelled by user") == "inconclusive"
 
 
 def test_request_overrides_cannot_escape_token_or_concurrency_budget():

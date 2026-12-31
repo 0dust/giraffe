@@ -15,7 +15,7 @@ from tests.test_ux_results import run_render_checks
 @pytest.mark.parametrize('custom', [False, True])
 def test_completed_results_offer_one_button_beside_closed_disclosure(verdict, custom):
     run_render_checks(r'''
-const saved=report([check('generation','skipped',{summary:'Not selected for this run.'})]);
+const saved=report([notSelected('generation')]);
 saved.overall=VERDICT;
 saved.manifest.config.checks=CUSTOM?['json']:DEFAULT_CHECKS;
 const html=detail(saved);
@@ -35,7 +35,7 @@ assert.equal(disclosure.querySelector('p').textContent,'No traffic was sent for 
 
 def test_button_requires_available_checks_and_completed_saved_report():
     run_render_checks(r'''
-const saved=report([check('access','pass'),check('generation','skipped',{summary:'Not selected for this run.'})]);
+const saved=report([check('access','pass'),notSelected('generation')]);
 for(const status of ['running','stopping','queued','error']){
  detail(saved,{state:status});assert.equal(document.querySelector('[data-action="choose-next-checks"]'),null);
 }
@@ -139,7 +139,7 @@ def test_post_run_guard_ignores_choose_next_checks_until_it_expires():
  rerun=async options=>{assert.equal(options.step,2);reruns++;};schedulePoll=()=>{};
  state.detail={id:'live',state:'running',config:{targets:[]},progress:{},events:[]};renderDetail();
  state.detail={id:'live',state:'completed',report:report([
-  check('access','pass'),check('generation','skipped',{summary:'Not selected for this run.'})
+  check('access','pass'),notSelected('generation')
  ])};renderDetail();
  const configBefore=state.config,stepBefore=state.setupStep,hashBefore=location.hash;
  await listeners.click({target:$('[data-action="choose-next-checks"]')});assert.equal(reruns,0);
@@ -186,7 +186,7 @@ def test_legacy_selection_falls_back_to_report_rows():
     run_render_checks(r"""
 const saved=report([check('access','pass')]);delete saved.manifest.config.checks;
 detail(saved);assert.equal(document.querySelector('[data-action="choose-next-checks"]'),null);
-saved.checks.push(check('multi_user','skipped',{summary:'Not selected for this run.'}));
+saved.checks.push(notSelected('multi_user'));
 detail(saved);
 assert.equal(document.querySelectorAll('[data-action="choose-next-checks"]').length,1);
 const disclosure=document.querySelector('.checks-not-selected');

@@ -17,7 +17,7 @@ from typing import Callable
 
 from fastapi import HTTPException
 
-from giraffe import states, storage
+from giraffe import reason_codes as rc, states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
@@ -127,6 +127,22 @@ def public_summary(value: dict) -> dict:
     value["request_counts"] = (known_request_counts(value.get("request_counts"))
                                or unavailable_request_counts(value.get("request_counts")))
     return value
+
+
+def _label_unselected_summary_checks(summary: dict, config) -> None:
+    """RunReport.label_unselected_checks for summary.json, whose rows are not validated: reasons become a
+    list of coded objects, and a row that is not an object is left for the reader to reject."""
+    checks = summary.get("checks")
+    selected = config.get("checks") if isinstance(config, dict) else None
+    for check in checks if isinstance(checks, list) else ():
+        if not isinstance(check, dict):
+            continue
+        if "reasons" in check:
+            reasons = check["reasons"] if isinstance(check["reasons"], list) else []
+            check["reasons"] = [item for item in reasons if isinstance(item, dict) and isinstance(item.get("code"), str)]
+        if (isinstance(selected, list) and check.get("status") == states.CHECK_SKIPPED and not check.get("reasons")
+                and check.get("id") not in selected):
+            check["reasons"] = [rc.reason("not_selected").model_dump(mode="json")]
 
 
 def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal=False, reason=None) -> list[dict]:
@@ -269,6 +285,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if summary_present and not is_link(summary_path) and not report_valid:
         try:
             summary = deepcopy(read_summary(summary_path))
+            _label_unselected_summary_checks(summary, meta.get("config"))
             # An intact journal of a run with its own metadata is still recoverable (F14).
             if not journal_present or not meta:
                 meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
