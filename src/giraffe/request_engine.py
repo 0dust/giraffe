@@ -23,8 +23,10 @@ from .client import no_response_failure
 from .conditions import request_status
 from .display_format import plain_number
 from .fixtures import remove_quoted_images
+from .measurement_reasons import record_engine_reasons
 from .message_content import text_chars
-from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
+from .models import (PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord,
+                     ServiceTiming, SHARED_BASELINE_EXCLUDED_WORKLOADS)
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
 from .stop_cause import stopping_fields
@@ -847,6 +849,7 @@ async def request(
                         "transport_timeout", "request_deadline",
                     })))
         record.intentional = intentional
+        record_engine_reasons(record)
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
                 and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
                 and (run.suite_cancel_requested is not None and run.suite_cancel_requested()
@@ -870,6 +873,9 @@ async def request(
                 run.records.append(record)
                 run._observe_placement(target, record)
                 _qualify_prefill(run, target, record)
+                if record._service_timing_candidate is not None:
+                    record.service_timing = ServiceTiming.qualified(record._service_timing_candidate, vars(record))
+                    record._service_timing_candidate = None
                 if record.scenario not in states.SETUP_PROBE_SCENARIOS:
                     run.saved_counts[record.target] += 1
                     run._publish_request_counts()
@@ -924,9 +930,9 @@ async def request(
                     "elapsed_ms", "first_output_ms", "check_ids", "http_status", "retry_after_seconds", "sent",
                     "request_timeout_seconds", "termination_reason", "termination_limit_seconds",
                     "started_at", "dispatch_ms", "completed_ms", "timing_start_ms",
-                    "tool_call_reply",
+                    "tool_call_reply", "service_timing",
                     *({"request_body_sent_ms"} if record.request_body_sent_ms is not None else ()),
-                    "timing_schema", "first_token_ms", "first_reasoning_ms", "last_output_ms",
+                    "timing_schema", "missing_reasons", "first_token_ms", "first_reasoning_ms", "last_output_ms",
                     "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",
                     "first_read_answer_chars", "first_read_output_tokens", "last_read_output_tokens",
                     "read_output_tokens_source",
@@ -979,8 +985,8 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
     count = count if count is not None else run.config.samples
     workload = specs[0].workload if specs else {}
     request_parameters = {"concurrency": concurrency,
-        "same_prompt": bool(specs) and len({json.dumps(specs[i % len(specs)].messages, sort_keys=True)
-                                           for i in range(count)}) == 1}
+        "same_prompt": len({json.dumps(specs[i].messages, sort_keys=True)
+                            for i in range(min(count, len(specs)))}) == 1}
     run.start_condition(target.name, scenario, workload, count, request_parameters=request_parameters)
     run.emit("scenario_started", target.name, scenario, planned_requests=count)
     if not specs:

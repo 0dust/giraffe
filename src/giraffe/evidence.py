@@ -159,7 +159,7 @@ class EvidenceWriter:
     def progress(self, event: dict) -> None:
         if (event.get("event", "").startswith(("check_", "condition_"))
                                  or event.get("check") or event.get("condition_summary")
-                                 or event.get("event") in {"scale_down_updated", "timeout_warning"}):
+                                 or event.get("event") in {"scale_down_updated", "timeout_warning", "knee_measured"}):
             if self._closed or self._error is not None:
                 self.dropped_count += 1
                 return
@@ -468,6 +468,11 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
         rc.check_reasons(check)
     from .models import overall_status
     request_counts = _recovered_request_counts(records.values(), preflight, snapshot)
+    # Finished requests and check events survive, but the journal omits these run observations.
+    missing_reasons = {key: "journal_not_retained" for key in (
+        "client_timing_health", "schedule_transitions", "serving_telemetry",
+        "load_test", "multi_user", "sessions", "session_performance",
+    )}
     return RunReport(run_id=header.get("run_id", meta.get("run_id", directory.name)),
         started_at=header.get("started_at", meta.get("started_at", datetime.now(timezone.utc).isoformat())),
         finished_at=datetime.now(timezone.utc).isoformat(), overall=overall_status(list(checks.values()), reason), manifest=manifest,
@@ -476,7 +481,7 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
             ([f"{dropped} evidence records not written to evidence.jsonl"] if dropped else []) +
             list(dict.fromkeys(warning_messages)),
         observations={"request_counts": request_counts, "interrupted": True, "judge_scores_missing": True, "evidence_dropped_count": dropped,
-                      "stop_cause": stop_cause, "targets": targets})
+                      "stop_cause": stop_cause, "targets": targets, "missing_reasons": missing_reasons})
 
 
 def _recovered_request_counts(records, preflight, snapshot):

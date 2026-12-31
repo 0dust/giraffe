@@ -260,6 +260,24 @@ def test_plain_text_generation_window_is_named_only_with_an_itl_value():
         assert action == (f'Choose "{label(value, "full:generation")}" in the Measurement menu.' if has_value else None)
 
 
+def test_named_window_replaces_long_advice_and_commands_but_keeps_every_count():
+    codes = ("tool_call", "tool_call", "short_answer", "final_only_usage")
+    tools = [record(str(i), check_ids=["tools"], scenario="tools", recorded=False,
+                    missing_reasons={"generation_pace": code}) for i, code in enumerate(codes)]
+    fallback = rows(run(*tools), "full:tools")["generation_pace"]
+    assert fallback["action_commands"] == ["--checks tools,generation"]
+    assert "--checks tools,generation" in fallback["full_action"]
+    answer = record("answer", **PACE_BASE, check_ids=["correctness"], scenario="correctness_c1")
+    value = run(*tools, answer)
+    result = summary(value, window="full:tools")
+    for group in ("metrics", "distributions"):
+        row = result[group]["generation_pace"]
+        assert row["full_reason"] == fallback["full_reason"]
+        assert row["action_window"] == "full:correctness_c1"
+        assert row["action"] == f'Choose "{label(value, "full:correctness_c1")}" in the Measurement menu.'
+        assert "full_action" not in row and "action_commands" not in row
+
+
 def test_token_timing_and_reasoning_that_another_check_recorded_name_its_window():
     events = [{"kind": "answer", "at_ms": at, "read_id": at, "token_count": 5} for at in (10, 100)]
     unverified = record("tool", **{**PACE_BASE, "check_ids": ["tools"], "scenario": "tools", "tool_calls": [{"function": {"name": "test"}}],
@@ -338,9 +356,7 @@ def test_tool_call_replies_keep_their_advice_however_they_end_and_are_saved(tmp_
         assert retention == "all" or not any(reply.tool_calls for reply in saved.requests if reply.valid)
         for reply in replies:
             found = {key: (row["value"], row["reason"], row["action"]) for key, row in rows(saved, f"full:{reply.id}").items()}
-            # Without the text, a saved report cannot tell whether the model emitted reasoning, and says so.
-            assert {key: (value, found[key]) for key, value in advice[reply.id].items()
-                    if found[key] != value and "reasoning" not in key} == {}, (retention, reply.id)
+            assert found == advice[reply.id], (retention, reply.id)
         assert json.loads("".join(expanded_report_chunks(path)))["performance"] == saved.performance
 
 
@@ -416,10 +432,13 @@ def test_export_reads_each_window_once_for_advice(monkeypatch):
         assert exported["values"][exported["keys"][f"{target}|{window}"]]["targets"][0]["summaries"] == summaries
 
 
-@pytest.mark.parametrize("schema", [8, 9])  # Main saved this advice under both.
-def test_saved_report_with_earlier_advice_is_explained_again(schema):
+@pytest.mark.parametrize("schema", range(8, 17))
+@pytest.mark.parametrize("versioned", [True, False])
+def test_saved_report_with_earlier_advice_is_explained_again(schema, versioned):
     value = run(gateway())
     raw = value.model_dump(mode="json")
+    if not versioned:
+        raw.pop("schema_version")
     raw["performance"]["performance_schema"] = schema
     raw["performance"]["targets"][0]["summaries"]["full:gateway_access"]["metrics"]["tpot"]["action"] = (
         "Choose a streamed workload in the Measurement menu.")

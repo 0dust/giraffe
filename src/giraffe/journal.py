@@ -108,6 +108,11 @@ class RecordLine(BaseModel):
     @model_validator(mode="wrap")
     @classmethod
     def keep_measurements(cls, value, handler):
+        # Timing validation needs the journal's final send flag. Preserve malformed
+        # nested flags so RequestRecord still rejects them.
+        if isinstance(value, dict) and isinstance(record := value.get("record"), dict):
+            if type(value.get("sent")) is bool and (record.get("sent") is None or type(record["sent"]) is bool):
+                value = {**value, "record": {**record, "sent": value["sent"]}}
         # An accepted YAML tool schema with a numeric key fails its own check once saved as JSON.
         try:
             return handler(value)

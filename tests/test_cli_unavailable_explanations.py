@@ -32,6 +32,8 @@ def test_default_run_without_usage_explains_cli_kpis(tmp_path, capsys):
     output = capsys.readouterr().out
     assert result in {0, 1, 2}
     saved = RunReport.model_validate_json((tmp_path / "run" / "report.json").read_text())
+    replies = [r for r in saved.requests if r.outcome == "ok" and r.stream]
+    assert replies and all(r.missing_reasons.get("output_tokens") == "no_usage_counts" for r in replies)
     target = saved.performance["targets"][0]
     metrics = target["summaries"][target["default_window"]]["metrics"]
     row = metrics["output_throughput"]

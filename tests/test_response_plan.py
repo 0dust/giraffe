@@ -284,6 +284,7 @@ def test_catalog_rejects_duplicate_ids():
     ("consistency", ("consistency",), "interactions", "workloads.consistency", "interaction_evaluation.evaluate_workload"),
     ("tools", ("tools",), "interactions", "workloads.tools", "interaction_evaluation.evaluate_workload"),
     ("load", ("load_test",), "stress", "load_test.execute", "load_test.result"),
+    ("knee", ("knee",), "stress", "knee.execute", "knee.result"),
     ("scale_down", ("scale_down",), "stress", "scale_down.execute", "scale_down.result"),
     ("gateway_access", ("gateway_access",), "gateway", "gateway_access.execute", "gateway_access.result"),
     ("gateway_policy", ("gateway_policy",), "gateway", "gateway_policy.execute", "gateway_policy.result"),

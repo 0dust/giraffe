@@ -180,6 +180,7 @@ BASELINE_REASON_CODES: Final = {
     "user_slots_differs": BASELINE_NOT_COMPARABLE,
     "load_work_excluded": BASELINE_NOT_COMPARABLE,
     "scale_down_unsupported": BASELINE_NOT_COMPARABLE,
+    "knee_unsupported": BASELINE_NOT_COMPARABLE,
 }
 
 LOAD_ACCEPTANCE_NOT_ESTABLISHED: Final = "not_established"

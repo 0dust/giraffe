@@ -30,7 +30,7 @@ def stress_scenario(scenario: str) -> bool:
     # Scheduled warmup traffic shares stress accounting with its measurement window.
     return (scenario.startswith(("context", "load_"))
             or scheduled_multi_user_window(scenario.removesuffix("_warmup"))
-            or scenario in {"sustained", "recovery", "recovery_baseline", "recovery_prime", "limits",
+            or scenario in {"knee", "sustained", "recovery", "recovery_baseline", "recovery_prime", "limits",
                             "stop_control", "client_cancel", "client_deadline", "backend_cancel",
                             "cancellation_probe", "cancellation_baseline"})
 

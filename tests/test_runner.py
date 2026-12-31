@@ -3836,12 +3836,14 @@ def test_live_request_events_keep_identity_and_exclude_response_bodies(monkeypat
                     "completed_ms", "timing_start_ms", "timing_schema", "first_token_ms", "first_reasoning_ms",
                     "last_output_ms", "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",
                     "first_read_answer_chars", "first_read_output_tokens", "last_read_output_tokens",
-                    "read_output_tokens_source",
+                    "read_output_tokens_source", "missing_reasons",
                                       "max_stream_gap_ms", "input_tokens", "output_tokens",
                     "completion_tokens", "reasoning_tokens", "cached_prompt_tokens", "finish_reason"}
             assert not {"output", "reasoning", "tool_calls", "assistant_message", "evaluation",
                         "logprob_evidence", "content_reads", "reasoning_reads", "output_events"} & record.keys()
-            assert all(not isinstance(value, (dict, list)) for key, value in record.items() if key != "check_ids")
+            assert record["missing_reasons"] == by_id[record["id"]].missing_reasons == {"scheduled_ms": "not_scheduled"}
+            assert all(not isinstance(value, (dict, list)) for key, value in record.items()
+                       if key not in {"check_ids", "missing_reasons"})
             for field in ["dispatch_ms", "completed_ms", "timing_schema", "output_tokens", "first_token_ms"]:
                 assert record[field] == getattr(by_id[record["id"]], field)
             assert event["request_counts"]["available"] is True

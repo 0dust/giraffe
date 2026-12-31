@@ -3,15 +3,18 @@
 import threading
 import asyncio
 import json
+from unittest.mock import Mock
 
 import pytest
 
+from giraffe import request_engine
 from giraffe.conditions import condition_for
 from giraffe.models import RequestRecord, RequestSpec
 from giraffe.runner import _Run
 from giraffe.workloads import spec
 from tests.test_condition_tracking import configuration
 from tests.test_ux_results import run_render_checks
+from tests.virtual_clock import run_virtual
 
 
 class RecordingClient:
@@ -34,7 +37,7 @@ async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
                 "completed_ms", "timing_start_ms", "timing_schema", "first_token_ms", "first_reasoning_ms",
                 "last_output_ms", "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",
                 "first_read_answer_chars", "first_read_output_tokens", "last_read_output_tokens",
-                "read_output_tokens_source",
+                "read_output_tokens_source", "missing_reasons",
                 "max_stream_gap_ms", "input_tokens", "output_tokens",
                 "completion_tokens", "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
                 "request_timeout_seconds", "termination_reason", "termination_limit_seconds", "sent", "not_dispatched", "outcome"}
@@ -46,10 +49,28 @@ async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
             assert event["request"]["not_dispatched"] is False
             assert not {"output", "reasoning", "tool_calls", "assistant_message", "evaluation",
                         "logprob_evidence", "content_reads", "reasoning_reads", "output_events"} & event["request"].keys()
-            assert all(not isinstance(value, (dict, list)) for key, value in event["request"].items() if key != "check_ids")
+            assert event["request"]["missing_reasons"] == {"scheduled_ms": "not_scheduled"}
+            assert all(not isinstance(value, (dict, list)) for key, value in event["request"].items()
+                       if key not in {"check_ids", "missing_reasons"})
     parameters = run.observations["local"]["conditions"][0]["condition"]["parameters"]
     assert parameters["input_chars"] == [5, 6]
     assert parameters["output_tokens"] == 24
+
+
+@pytest.mark.parametrize(("prompts", "count", "same"), [
+    (["a"], 10, True), (["a", "a", "b"], 2, True), (["a", "b"], 5, False),
+])
+def test_same_prompt_only_inspects_the_scheduled_prefix_once(monkeypatch, prompts, count, same):
+    config = configuration()
+    run = _Run(config, None, None)
+    requests = [spec(prompt, "short", "serving") for prompt in prompts]
+    serializer = Mock(wraps=json)
+    monkeypatch.setattr(request_engine, "json", serializer)
+    records = run_virtual(monkeypatch, run.group(config.targets[0], RecordingClient(), requests, "warm", count=count))
+    assert len(records) == count
+    parameters = run.observations["local"]["conditions"][0]["condition"]["parameters"]
+    assert parameters["same_prompt"] is same
+    assert serializer.dumps.call_count <= min(count, len(requests))
 
 
 async def test_dispatch_callback_updates_the_original_workload_seen_by_the_record():

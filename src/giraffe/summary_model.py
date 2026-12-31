@@ -594,6 +594,10 @@ def _check_lines(report: RunReport, targets: list[str], prefill: dict[str, tuple
 def _performance(report: RunReport) -> list[PerformanceBlock]:
     blocks = []
     for entry in default_window_summaries(report):
+        # Pooling the adaptive levels hides the throughput/latency tradeoff.
+        # The point-by-point section below also works in mixed-check runs.
+        if entry.window == "full:knee":
+            continue
         blocks.append(PerformanceBlock(entry.target, entry.window, entry.workload_label, entry.rows, entry.unavailable))
     return blocks
 
@@ -645,6 +649,9 @@ def _sections(report: RunReport, prefill: dict[str, tuple[dict, str]]) -> list[E
             sections.append(ExtraSection("gateway_access", check.target, policy))
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
+        if check.id == "knee" and "points" in check.metrics:
+            data = check.metrics if check.status == states.CHECK_PASS else {**check.metrics, "knee": None}
+            sections.append(ExtraSection("knee", check.target, data))
         if check.id == "tools" and (attempts := check.metrics.get("attempts")):
             sections.append(ExtraSection("tool_attempts", check.target, attempts))
         if check.id == "prefill" and check.target in prefill:

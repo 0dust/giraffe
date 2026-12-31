@@ -7,6 +7,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import count
+import math
 import os
 from pathlib import Path
 import threading
@@ -34,7 +35,7 @@ _REQUEST_FIELDS = frozenset({
     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
     "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
     "tool_calls_stripped",
-    "input_chars", "requested_max_tokens", "requested_input_tokens", "sent"})
+    "input_chars", "requested_max_tokens", "requested_input_tokens", "sent", "service_timing"})
 
 
 @dataclass
@@ -192,6 +193,18 @@ def _apply_progress(run: dict, event: dict) -> None:
     run["progress"].update({key: event[key] for key in (
         "completed", "max_requests", "planned_total", "elapsed_seconds")
         if key in event and (event[key] is None or type(event[key]) in (int, float))})
+    knee = event.get("knee")
+    if (isinstance(knee, dict) and isinstance(knee.get("target"), str)
+            and all(type(knee.get(key)) is int for key in ("concurrency", "measurements"))):
+        rate = knee.get("throughput_rps")
+        level = knee.get("throughput_concurrency")
+        run["progress"]["knee"] = {
+            "target": knee["target"], "concurrency": knee["concurrency"], "measurements": knee["measurements"],
+            "throughput_concurrency": level if type(level) is int else None,
+            "throughput_rps": rate if type(rate) in (float, int) and math.isfinite(rate) else None,
+        }
+    else:
+        run["progress"].pop("knee", None)
     if event.get("event") == "timeout_warning":
         warnings, warning = run["warnings"], event["timeout_warning"]
         warnings[warning["key"]] = warning

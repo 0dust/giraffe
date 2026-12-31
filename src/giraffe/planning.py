@@ -201,7 +201,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
         return {"sessions": "sessions", "consistency": "consistency", "tools": "tool_checks",
                 "prefix": "prefix", "prefill": "prefill", "sessions_wait": "sessions.delay_seconds",
                 "gateway_access": "gateway_access.request_timeout_seconds",
-                "gateway_attribution": "request_timeout_seconds"}.get(check, "test_options." + check)
+                "gateway_attribution": "request_timeout_seconds", "knee": "concurrency"}.get(check, "test_options." + check)
 
     def timing_check(identifier):
         if identifier.startswith("load_"):
@@ -1175,7 +1175,8 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
             "unknown_time_components": unknowns, "confidence": confidence,
             "confidence_details": {"fixed_fraction": fixed_fraction, "drain_uncertainty_fraction": drain_fraction,
                                    "insufficient_observations": list(dict.fromkeys(uncertain_observations))},
-            "time_timeline": [item for phase in phases(timeline) for item in phase], "budget_high_seconds": budget_high,
+            "time_timeline": [item for phase in phases(timeline) for item in phase],
+            "budget_high_seconds": None if "knee" in selected else budget_high,
             "estimate_exclusions": ["setup/connection", "AI evaluation", "report generation"],
             "time_bound_reasons": reasons, "time_estimate_assumptions": ([
                 "Finite request groups model immediate replenishment from comparable recorded distributions; explicit batch barriers retain batch maxima. Large variable pools use conservative work/drain bounds. A nominal 99% prediction interval combines service variance and finite-cohort uncertainty across sequential groups, with Student-t and measured-skew corrections. Medium confidence requires 150 samples from one run or at least 15 samples per setting across 3 consistent runs, at least 99% accounted timing coverage (including small measured inter-batch overhead only after 3 runs), no unknown components and a combined relative half-width at most 50% (single-run components also require a prediction half-width at most 40%). Each run has equal total weight, so recent runs weigh no less than older runs; pooling stops at a detected latency shift."
@@ -1281,7 +1282,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if generation_batch := response.get("generation"):
         add("generation", generation_batch.count, f"{generation_batch.count} copies of the generated passage.")
 
-    pack_selected = config.request_source == "request_pack" and bool(selected & {"load", "correctness"})
+    pack_selected = config.request_source == "request_pack" and bool(selected & {"load", "correctness", "knee"})
     pack = active_pack(config)
     details = pack_details if pack_details is not None else pack_summary(config) if pack else None
     for check in sorted(selected & {"generation", "context", "correctness", "json",
@@ -1492,6 +1493,13 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 "msg":"Expected scheduled Load test requests exceed the total request budget; some tests will be truncated.",
                 "values":{"expected_scheduled_requests":load_plan["expected_scheduled_requests"]*target_count,"max_requests":config.max_requests}})
         warnings.extend(w["msg"] for w in load_warnings)
+    if "knee" in selected:
+        add("knee", None,
+            f"Automatically explore concurrency up to {config.knee_cap:,} per endpoint. "
+            "Measured throughput determines the next level and when to stop.",
+            kind="bounded", source="your dataset" if pack_selected else
+            "saved questions" if config.custom_fixtures else "generated examples")
+        rows[-1]["concurrency_cap"] = config.knee_cap
     if "multi_user" in selected:
         from giraffe.multi_user import _planned_observation
         settings = config.multi_user
@@ -1608,7 +1616,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         warnings.append("AI judge calls run separately from the target request budget and send cases and generated answers to each judge.")
         warnings.extend(evaluator["readiness_errors"])
     if config.request_source == "request_pack" and not pack_selected:
-        warnings.append("Your dataset is inactive: select Answer correctness or Capacity under load to use it.")
+        warnings.append("Your dataset is inactive. Select Answer correctness, Load test or Knee discovery to use it.")
     if config.overlap_models and target_count > 1:
         warnings.append("Models run at the same time and share Max concurrency. Their actual overlap depends on when request slots become free.")
     known_counts, planned_counts, counted = {}, {}, {}
@@ -1816,7 +1824,8 @@ def image_warnings(config: RunConfig | ConfigDraft) -> list[str]:
     from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
     from giraffe.question_stack import question_images
 
-    if active_pack(config):
+    if (config.request_source == "request_pack" and config.request_pack
+            and {"load", "correctness", "knee"}.intersection(config.checks)):
         count = sum(question_images(case.messages) > 0 for case in config.request_pack.cases)
     elif custom_fixtures_used(config):
         try:
@@ -1888,7 +1897,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
     warnings.extend(row["message"] for row in correctness_history if row["status"] == "warning")
     return {**timing, "context_windows": effective_windows, "arrival_history": arrival_history, "correctness_history": correctness_history,
             "count_kind": kind, "planned_per_target": planned,
-            **({"request_count_label": request_count_label} if load_plan else {}),
+            **({"request_count_label": request_count_label} if load_plan or "knee" in config.checks else {}),
             "planned_total": planned_total,
             **({"planned_target_counts": planned_counts} if planned_counts and planned is None else {}),
             **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
