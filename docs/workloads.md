@@ -839,6 +839,38 @@ rate uses total output usage divided by total request time and remains separate.
 Older request records without boundary counts cannot establish the corrected
 generation pace, while their saved timing and total usage remain readable.
 
+## Gateway and model server time
+
+Giraffe streams replies by default. A stream's headers arrive before the
+answer finishes, so they cannot establish how much time each service spent
+on the full reply. For a separate diagnostic, run with
+`--checks serving --no-stream` (or `checks: [serving]` and `stream: false` in YAML). This
+measures new requests and cannot explain the wait on an earlier stream.
+
+Open **Timing & transport details** in the run or standalone HTML report.
+Giraffe shows two measurements when the same non-streaming response supplies
+both [LiteLLM headers](https://github.com/BerriAI/litellm-docs/blob/main/docs/proxy/response_headers.md).
+
+- **Gateway overhead** comes from `x-litellm-overhead-duration-ms`.
+- **Model server processing** comes from `llm_provider-openai-processing-ms`,
+  the forwarded [provider API processing time](https://developers.openai.com/api/reference/overview#debugging-requests).
+  It can include work beyond inference.
+
+OpenAI-compatible endpoints such as vLLM, SGLang, Ollama and llama.cpp may
+omit `openai-processing-ms`. If the provider omits it or the gateway does
+not forward it, the pair is unavailable. Subtracting overhead from
+`x-litellm-response-duration-ms` still includes
+[network time](https://docs.litellm.ai/docs/proxy/lens/traces).
+For example, a 120 ms client wait with 5 ms of overhead and 90 ms of
+reported provider processing leaves 25 ms unattributed.
+
+The optional `requests[].service_timing` object records `gateway_overhead_ms`
+and `provider_processing_ms` with their source and scope. The pair is omitted
+for streams, setup probes, unsuccessful responses,
+missing or inconsistent measurements, and reported cache hits, retries or
+fallbacks. Giraffe relies on the gateway to report these events. These
+measurements leave the client timings and verdicts unchanged.
+
 ## Server prefill time on ordinary requests
 
 For supported llama.cpp responses, **Timing & transport details** in a run or

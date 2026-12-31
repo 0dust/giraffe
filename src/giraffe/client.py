@@ -2104,6 +2104,9 @@ class LLMClient:
                     usage_consistent=usage_consistent, separate_reasoning=separate_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
+            if record.valid and not stream and record.stream_end_ms is not None:
+                from .gateway_response import service_timing
+                record._service_timing_candidate = service_timing(response.headers, record.stream_end_ms)
             observe("terminal")
             if spec.identity is not None:
                 from .identities import discard_identity_response
