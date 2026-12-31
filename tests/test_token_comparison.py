@@ -1083,6 +1083,26 @@ def test_reasoning_that_the_reasoning_check_sees_is_never_compared(monkeypatch, 
         ("mismatch" if extra else "unverified_usage", "reasoning_or_tool_call")}
 
 
+@pytest.mark.parametrize("details,usage,comparable,observed", [
+    ([{"type": "reasoning.text", "text": "Two."}], {}, False, True),
+    (None, {"reasoning_tokens": 1}, False, True),
+    ([{"type": "reasoning.text", "text": " "}], {}, False, False),
+    ([{"type": "reasoning.encrypted", "data": "opaque"}], {}, False, False),
+    (None, {"reasoning_tokens": 0}, True, False),
+])
+def test_token_comparison_exclusion_does_not_prove_reasoning(monkeypatch, local_tokenizer, details, usage,
+                                                          comparable, observed):
+    delta = {"content": "4", "reasoning_details": details}
+    report = measured_run(monkeypatch, "4", deltas=[(delta, ["4"])], count=1, reasoning_tokens=None,
+                          usage=usage, retention="none")
+    asked = [record for record in report.requests if record.answer_tokens]
+    assert asked
+    for record in asked:
+        assert record.answer_tokens.reason == (None if comparable else "reasoning_or_tool_call")
+        assert record.missing_reasons["first_reasoning_ms"] == ("reasoning_untimed" if observed else "no_reasoning")
+        assert record.missing_reasons["reasoning_tokens"] == ("no_reasoning_tokens" if observed else "no_reasoning")
+
+
 def city_call(city):
     return {"name": "weather", "arguments": json.dumps({"city": city})}
 

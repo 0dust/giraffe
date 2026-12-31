@@ -21,6 +21,7 @@ from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationErr
 
 
 from . import __version__, states
+from .measurement_reasons import MeasurementField, MeasurementReason
 from .message_content import accepted_content, image_count, images_omitted, without_images
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
@@ -85,10 +86,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "8"
+CURRENT_SCHEMA = "9"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7", "8"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -3032,6 +3033,7 @@ class RequestRecord(PersistedModel):
     # Version 0 denotes saved records without receipt-event evidence. All times
     # below are monotonic milliseconds relative to the same request timer.
     timing_schema: int = 0
+    missing_reasons: dict[MeasurementField, MeasurementReason] = Field(default_factory=dict)
     first_token_ms: float | None = None
     first_token_reason: str | None = "Timing schema predates client content-event collection."
     output_events: list[dict[str, Any]] = Field(default_factory=list)

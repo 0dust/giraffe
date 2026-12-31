@@ -26,7 +26,7 @@ from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition, an explanation or a name it quotes changes: stored summaries of another
 # version are recomputed.
-PERFORMANCE_SCHEMA = 15
+PERFORMANCE_SCHEMA = 17
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -596,15 +596,12 @@ def _window_summary(report, target, window, records, series, observation, *, mea
     dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − tokens in the first answer read); token counts proven by streamed logprobs and usage")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
-    timing_exclusions = Counter(reason[1] for r in good if (reason := r.token_timing_reason))
-    metrics["tpot_direct"]["exclusion_reasons"] = dict(timing_exclusions)
     dist("generation_pace", generation_rates, "Generation pace (per request)", "tok/s",
          "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (r.itl_ms or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
     dist("itl", itl, "Inter-token latency (ITL)", "ms", "Gaps between answer arrivals (network reads, including whitespace-only reads) with token counts proven by streamed logprobs and usage; tokens that arrive together form one arrival")
     metrics["itl"]["capability_evidence"] = dict(evidence_states)
-    metrics["itl"]["exclusion_reasons"] = dict(timing_exclusions)
     for key, prop in (("answer_read_gap", "read_gaps_ms"), ("reasoning_read_gap", "reasoning_read_gaps_ms"), ("itl", "itl_ms")):
         eligible_records = modern if key == "itl" else event_records
         eligible_count = len(good) if key == "itl" else n
@@ -792,9 +789,16 @@ def _window_summary(report, target, window, records, series, observation, *, mea
     }
     if source_rows:
         sections["prompt_sources"] = source_rows
-    from .availability import WindowFacts, explain_window
-    facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
-                        cohort=records, dispatched=dispatched, measured_in=measured_in)
+    from .availability import WindowFacts, explain_window, timing_exclusion
+    # Both measures require the same proven token arrivals. A retained reply
+    # can lack the original stream, so count only exclusions recorded at receipt.
+    timing_exclusions = Counter(reason for r in good
+                                if (reason := timing_exclusion(r.missing_reasons.get("token_timing"))))
+    for key in ("itl", "tpot_direct"):
+        metrics[key]["exclusion_reasons"] = dict(timing_exclusions)
+    facts = WindowFacts(report, window, population, good, rate_good, duration,
+                        cohort=records, dispatched=dispatched, cache_den=cache_den,
+                        occupancy_average=own_occupancy["average"], measured_in=measured_in)
     availability = explain_window(metrics, distributions, facts)
     for row in (*metrics.values(), *distributions.values()):
         states.check_metric_state(row["state"], row["value"])
@@ -1410,7 +1414,7 @@ def _saved_commands(row) -> tuple[str, ...]:
         return tuple(row["action_commands"] or ())
     from .models import CHECK_NAMES
     known = {*CHECK_NAMES}
-    action = row.get("action")
+    action = row.get("full_action") or row.get("action")
     issued = [found for found in _CHECKS_COMMAND.findall(action or "")
               if set(found.removeprefix("--checks ").split(",")) <= known]
     return tuple(action_commands(action, issued))
@@ -1421,7 +1425,8 @@ def same_value_as(metrics: dict, key: str) -> str | None:
 
     Client TTFT times the first token of any kind and first useful output the first answer or tool token; with no
     reasoning in the window they time the same token. Values that merely look alike never qualify."""
-    if key != "client_ttft" or (metrics.get("first_reasoning") or {}).get("state") != "not_applicable":
+    reasoning = metrics.get("first_reasoning") or {}
+    if key != "client_ttft" or reasoning.get("state") != "not_applicable" or reasoning.get("partial"):
         return None
     value, repeated = (metrics.get(key) or {}).get("value"), (metrics.get("first_useful_output") or {}).get("value")
     return "first useful output" if value is not None and value == repeated else None
@@ -1447,18 +1452,20 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                 if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
                     note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
                 rows.append((row["label"], quantity(row["value"], row["unit"]) + (f" ({'; '.join(note)})" if note else "")))
-            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
+            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "full_reason", "action", "full_action")):
                 shared.append(row)
             else:
-                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), _saved_commands(row))
+                group = (_state_text(row["state"]), row.get("full_reason") or row.get("reason"),
+                         row.get("full_action") or row.get("action"), _saved_commands(row))
                 groups.setdefault(group, []).append(row["label"])
         unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
                        for (state, reason, action, commands), labels in groups.items()]
         if shared:
             row_states = {row["state"] for row in shared}
             state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
-            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
-                                                  availability.get("action"), shared=True,
+            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared],
+                                                  availability.get("full_reason") or availability.get("reason"),
+                                                  availability.get("full_action") or availability.get("action"), shared=True,
                                                   commands=_saved_commands(availability)))
         entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
     return entries

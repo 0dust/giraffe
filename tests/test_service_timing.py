@@ -60,6 +60,9 @@ async def test_only_headers_on_the_same_completion_are_paired(monkeypatch, tmp_p
     live = [event["request"] for event in progress if event["event"] == "request_completed"]
     for rows in (live, api_report(saved)["requests"], [public_request_record(r) for r in saved.requests]):
         assert [row.get("service_timing") for row in rows] == expected
+    if not streaming:
+        assert live[0]["missing_reasons"]["generation_pace"] == "not_streamed"
+        assert saved.requests[0].missing_reasons == live[0]["missing_reasons"]
     assert "private-value" not in path.read_text() + json.dumps(live)
 
 

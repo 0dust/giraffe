@@ -66,7 +66,13 @@ progress bar appear above the details so you can follow the run. Checks scored o
 end appear in the final results. Set `NO_COLOR=1` for labels without colour. Use `--verbose`
 for scrolling stage lines. Redirected output and CI also use scrolling lines.
 
-An unavailable performance value states why and what to change.
+When a performance value is unavailable, the report counts the reasons recorded
+for requests in the selected window. For example, a reply with no answer text
+and a reply that reached the client's read timestamp limit can both lack a
+last-answer time. The report counts those causes separately. If the source
+recorded no reason, the report says how many requests lack that measurement.
+The request's `missing_reasons` in `report.json` keeps these codes even when
+response text is omitted.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their
 output allowance. For a reasoning model that exhausts its budget before answering,

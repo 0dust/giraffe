@@ -657,12 +657,16 @@ def test_live_rows_the_journal_and_compact_rows_keep_the_tool_call_mark(monkeypa
 
 def judged_tool_reply():
     """A finished tool-call reply that is too short to give a pace."""
-    return RequestRecord(
+    from giraffe.measurement_reasons import record_client_reasons
+
+    record = RequestRecord(
         id="r", target="local", fixture_id="pack:refund", scenario="pack_control", check_ids=["correctness"],
         started_at=datetime.now(timezone.utc).isoformat(), status="completed", valid=True, score=False,
         tool_call_reply=True, tool_calls=[call("call_2")], stream=True, timing_schema=1, dispatch_ms=0,
         timing_start_ms=0, completed_ms=60, elapsed_ms=60, first_output_ms=20, first_token_ms=20, stream_end_ms=60,
         output_tokens=1, completion_tokens=1, answer_reads=0)
+    record_client_reasons(record)
+    return record
 
 
 @pytest.mark.realtime(reason="uses the real Web app lifecycle")
@@ -673,7 +677,7 @@ async def test_recovered_journal_rows_keep_the_tool_call_mark(tmp_path):
     write_metadata(directory, {"id": "live-tool", "state": "running", "started_at": now, "heartbeat_at": now,
                                "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config,
                                "targets": [{"name": "local", "model": "test", "url": "http://local"}]})
-    lines = [{"type": "header", "schema_version": "8", "manifest": {"config": config}},
+    lines = [{"type": "header", "schema_version": "9", "manifest": {"config": config}},
              {"type": "record", "budget_request_slot": 0, "record": judged_tool_reply().model_dump(mode="json")}]
     (directory / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
     async with browser(tmp_path) as client:
@@ -696,10 +700,14 @@ async def test_live_performance_gives_the_tool_call_reason(tmp_path, monkeypatch
     async with browser(tmp_path) as client:
         identifier = await start(client)
         assert await asyncio.to_thread(ready.wait, 2)
-        performance = (await client.get(f"/api/runs/{identifier}/performance")).text
+        performance = (await client.get(f"/api/runs/{identifier}/performance")).json()
         await client.post(f"/api/runs/{identifier}/cancel", json={})
         await finished(client, identifier)
-    assert "Tool-call replies (1/1) do not establish answer-token pace." in performance
+    target, = performance["targets"]
+    pace = target["summaries"][target["default_window"]]["metrics"]["generation_pace"]
+    assert pace["cause"] == "not_applicable"
+    assert "1/1" in pace["reason"] and "Tool-call replies had no answer text." in pace["reason"]
+    assert pace["action"] is None
 
 
 @pytest.mark.parametrize("retention", ["none", "all"])
@@ -928,7 +936,7 @@ def test_recovery_keeps_the_score_of_a_tool_call_reply_to_a_judge_question(tmp_p
     dumped = config.model_dump(mode="json")
     write_metadata(tmp_path, {"id": "r", "state": "interrupted", "started_at": now, "config": dumped,
                               "targets": [{"name": "local", "model": "test", "url": "http://local"}]})
-    lines = [{"type": "header", "schema_version": "8", "manifest": {"config": dumped}},
+    lines = [{"type": "header", "schema_version": "9", "manifest": {"config": dumped}},
              {"type": "record", "budget_request_slot": 0, "record": record.model_dump(mode="json")}]
     (tmp_path / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
     recovered, = recover_evidence(tmp_path, {}).requests

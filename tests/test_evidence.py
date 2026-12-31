@@ -82,7 +82,8 @@ def test_evidence_recovers_latest_latched_cause_before_report(tmp_path, gateway)
 @pytest.mark.parametrize("retention,expected", [("all", "sensitive answer"), ("none", ""), ("failures", "")])
 def test_evidence_applies_retention_and_snapshots_pre_judging_record(tmp_path, retention, expected):
     writer = EvidenceWriter(tmp_path, {"config": {"retention": retention}})
-    finished = record().model_copy(update={"refused": True})
+    reasons = {"last_output_ms": "read_timestamps_capped", "completion_tokens": "no_usage_counts"}
+    finished = record(refused=True, missing_reasons=reasons)
     writer.record_finished(finished)
     finished.score = False
     finished.output = "changed by judging"
@@ -91,9 +92,17 @@ def test_evidence_applies_retention_and_snapshots_pre_judging_record(tmp_path, r
     assert report.requests[0].refused is True
     assert report.requests[0].score is None
     assert report.requests[0].output == expected
+    assert report.requests[0].missing_reasons == reasons
+    assert report.observations["missing_reasons"] == {key: "journal_not_retained" for key in (
+        "client_timing_health", "schedule_transitions", "serving_telemetry",
+        "load_test", "multi_user", "sessions", "session_performance",
+    )}
     assert (tmp_path / "evidence.jsonl").stat().st_mode & 0o777 == 0o600
     saved = write_report(report, tmp_path)
-    assert RunReport.model_validate_json(saved.read_bytes()).requests[0].refused is True
+    loaded = RunReport.model_validate_json(saved.read_bytes())
+    assert loaded.requests[0].refused is True
+    assert loaded.requests[0].missing_reasons == reasons
+    assert loaded.observations["missing_reasons"] == report.observations["missing_reasons"]
 
 
 def test_evidence_fsync_is_on_writer_thread_and_happens_without_close(tmp_path, monkeypatch):
@@ -818,7 +827,7 @@ def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
     base = record(0).model_dump(mode="json")
     base.pop("sent", None)
     lines = [
-        {"type": "header", "schema_version": "8", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
+        {"type": "header", "schema_version": "9", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
          "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
         {"type": "record", "record": {**base, "id": "legacy-missing", "http_status": 200, "valid": True}},
         {"type": "record", "sent": None, "record": {**base, "id": "envelope-null"}},

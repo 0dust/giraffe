@@ -34,7 +34,7 @@ def test_performance_only_shows_a_knee_for_its_own_measurement():
     assert row["value"] is None and row["reason"] == check.metrics["stop_reason"]
 
 
-@pytest.mark.parametrize("schema", [9, 10, 11, 12, 13, 14])
+@pytest.mark.parametrize("schema", range(9, 17))
 def test_stale_performance_rebuilds_discovery_and_server_diagnostics(schema):
     request = record().model_copy(update={"scenario": "knee", "check_ids": ["knee"]})
     check = CheckResult(id="knee", title="Knee discovery", target="t", status="pass",

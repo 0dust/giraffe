@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from giraffe.measurement_reasons import record_client_reasons
 from giraffe.models import RequestRecord, RunReport
 from giraffe.performance import PERFORMANCE_SCHEMA, build_performance, completion_buckets, concurrency_series
 from tests.performance_fixture import synthetic_report_1000
@@ -79,7 +80,7 @@ def test_distributions_timing_origins_dispatch_order_and_no_decimation():
 
 @pytest.mark.parametrize(("first_token_ms", "state", "sample_count", "reason"), [
     (0, "measured", 1, None),
-    (None, "insufficient_evidence", 0, "No timed streamed content event on 1/1 requests (legacy content-event evidence)."),
+    (None, "insufficient_evidence", 0, "Not recorded for 1/1 requests."),
 ])
 def test_client_ttft_explains_missing_samples_only(first_token_ms, state, sample_count, reason):
     result = summary(report([record(timing_schema=1, first_token_ms=first_token_ms)]))
@@ -378,10 +379,13 @@ def test_single_token_arrivals_have_no_grouping_detail_and_exclusions_name_reaso
         output_events=answer_events((100,1,1),(200,2,1),(400,3,1)))
     buffered=record("buffered", timing_schema=1, output_tokens=2, completion_tokens=2,
         output_events=answer_events((100,1,1),(100,1,1)))
+    assert summary(report([one, buffered]))["metrics"]["itl"]["exclusion_reasons"] == {}
+    record_client_reasons(buffered)
+    assert buffered.missing_reasons["token_timing"] == "single_arrival"
     itl=summary(report([one, buffered]))["metrics"]["itl"]
     assert itl["value"] == 150 and itl["detail"] is None
     assert itl["grouping"] == {"arrivals": 3, "multi_token_arrivals": 0, "tokens_per_arrival_mean": 1}
-    assert itl["exclusion_reasons"] == {"Every answer token arrived in one network read.": 1}
+    assert itl["exclusion_reasons"] == {"Every answer token arrived in one network read, leaving no interval to time.": 1}
 
 
 def test_cli_kpi_line_reports_tokens_per_arrival_for_grouped_itl():
@@ -704,11 +708,13 @@ def test_mixed_probe_cohort_is_in_measurement_scope():
 def test_window_summary_exposes_shared_precondition_without_dropping_row_copy():
     failed = record('failed')
     failed = failed.model_copy(update={'status': 'failed', 'valid': False, 'http_status': 503})
+    record_client_reasons(failed)
+    assert failed.missing_reasons['outcome'] == 'http_error_status'
     value = report([failed], config={'targets': [{'name': 't'}], 'checks': ['generation']})
     window = summary(value)
     note = window['availability']
     assert note['cause'] == 'data_missing'
-    assert 'HTTP 503' in note['reason']
+    assert '1/1' in note['reason'] and 'failed' in note['reason'] and 'HTTP 503' in note['reason']
     assert 'Fix the failing requests' in note['action']
     for key in ('input_tokens', 'cached_tokens', 'itl'):
         row = window['metrics'][key]
