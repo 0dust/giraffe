@@ -1,6 +1,7 @@
 """Run-level vLLM evidence. No model, GPU or remote exporter required."""
 
 import json
+import time
 
 import pytest
 
@@ -112,6 +113,132 @@ def test_missing_source_does_not_synthesize_zero_or_change_old_cache_hit_metric(
     json.dumps(breakdown(*pair), allow_nan=False)
 
 
+CACHED = "vllm:prompt_tokens_cached_by_source_total"
+CREATED = "vllm:prompt_tokens_cached_by_source_created"
+TIERS = ("device", "host", "disk", "p2p", "external_unspecified")
+
+
+def cached(values, started=1000, engine="0"):
+    def series(name, rows):
+        return "".join(f'{name}{{engine="{engine}",model_name="model",source="{tier}"}} {value}\n'
+                       for tier, value in zip(TIERS, rows))
+    text = series(CACHED, values)
+    return text if started is None else text + series(CREATED, [started + i / 1000 for i in range(len(values))])
+
+
+def tiers(*scrapes):
+    metrics = telemetry.derive_server_metrics({"snapshots": scrapes})
+    return [metrics[f"server_cached_prompt_{name}_tokens"] for name in TIERS]
+
+
+def values(rows):
+    return [row["value"] for row in rows]
+
+
+# Counter values from sequential requests to vLLM 0.36.0 with vLLM-Metal 0.36.0.post1. The disk
+# pair follows a server restart. Creation times are shortened.
+@pytest.mark.parametrize("first, last, prompt, expected", [
+    ((body([0, 0, 0]) + cached([0, 0, 0, 0, 0])), (body([1003, 0, 0]) + cached([0, 0, 0, 0, 0])),
+     [1003, 0, 0], [0, 0, 0, 0, 0]),
+    ((body([1003, 0, 0]) + cached([0, 0, 0, 0, 0])), (body([1014, 992, 0]) + cached([992, 0, 0, 0, 0])),
+     [11, 992, 0], [992, 0, 0, 0, 0]),
+    ((body([1014, 992, 0]) + cached([992, 0, 0, 0, 0])), (body([1025, 992, 992]) + cached([992, 992, 0, 0, 0])),
+     [11, 0, 992], [0, 992, 0, 0, 0]),
+    ((body([0, 0, 0]) + cached([0, 0, 0, 0, 0], 2000)), (body([11, 0, 992]) + cached([0, 0, 992, 0, 0], 2000)),
+     [11, 0, 992], [0, 0, 992, 0, 0]),
+], ids=["cold", "device", "host", "disk"])
+def test_cached_tokens_show_the_tier_that_the_transfer_count_merges(first, last, prompt, expected):
+    pair = snapshot(first, 0), snapshot(last, 2)
+    rows = tiers(*pair)
+    assert values(breakdown(*pair)) == prompt and values(rows) == expected
+    for tier, row in zip(TIERS, rows):
+        assert row["state"] == "measured" and row["scope"] == "server-wide" and CACHED in row["source"]
+        assert row["details"]["restore_tier"] == (tier if tier in {"host", "disk"} else None)
+
+
+def test_restart_without_a_falling_counter_is_excluded():
+    before = snapshot(body([5, 0, 0]) + cached([0, 0, 0, 0, 0]), 0)
+    after = snapshot(body([11, 0, 992]) + cached([0, 0, 992, 0, 0], 2000), 2)
+    assert values(tiers(before, after)) == [None] * 5
+    assert values(breakdown(before, after)) == [6, 0, 992]
+    series = telemetry.summarize({"snapshots": [before, after]}, .95)["series"]
+    assert [row["delta"] for row in series if row["name"] == CACHED] == [None] * 5
+    assert not any(row["name"] == CREATED for row in series)
+
+    later = snapshot(body([20, 0, 992]) + cached([0, 0, 1000, 0, 0], 2000), 3)
+    rows = tiers(before, after, later)
+    assert values(rows) == [0, 0, 8, 0, 0]
+    assert rows[0]["details"]["excluded_intervals"] == 1 and rows[0]["details"]["partial_coverage"]
+
+
+@pytest.mark.parametrize("before, after, expected", [
+    (None, None, [0, 992, 0, 0, 0]), (None, 1000, [None] * 5), (1000, None, [None] * 5),
+])
+def test_creation_times_may_be_absent_but_not_appear_or_vanish(before, after, expected):
+    pair = snapshot(cached([0, 0, 0, 0, 0], before), 0), snapshot(cached([0, 992, 0, 0, 0], after), 1)
+    assert values(tiers(*pair)) == expected
+
+
+@pytest.mark.parametrize("evidence", ["stale", "fresh", "old-last", "old-first"])
+def test_creation_times_must_be_fresh_and_unique(evidence):
+    """A metrics relay can serve the new process's totals with the old process's creation times."""
+    totals = cached([0, 0, 992, 0, 0], None)
+    old = cached([0] * 5).removeprefix(cached([0] * 5, None))
+    new = cached([0] * 5, 2000).removeprefix(cached([0] * 5, None))
+    age = {"stale": 90, "fresh": 1}.get(evidence)
+    created = {"old-last": new + old, "old-first": old + new}.get(evidence) or "".join(
+        f"{line} {int((time.time() - age) * 1000)}\n" for line in old.splitlines())
+    pair = (snapshot(body([5, 0, 0]) + cached([0] * 5), 0),
+            snapshot(body([11, 0, 992]) + totals + created, 2))
+    expected = [0, 0, 992, 0, 0] if evidence == "fresh" else [None] * 5
+    assert values(tiers(*pair)) == expected
+    assert values(breakdown(*pair)) == [6, 0, 992]
+    series = telemetry.summarize({"snapshots": list(pair)}, .95)["series"]
+    assert [row["delta"] for row in series if row["name"] == CACHED] == expected
+
+
+GOOD = cached([10, 1002, 10, 10, 10])
+
+
+@pytest.mark.parametrize("bad", [
+    "",  # vLLM before 0.32
+    cached([10, 1002]),
+    cached([9, 1002, 10, 10, 10]),
+    GOOD + cached([10, 1002, 10, 10, 10]),
+    GOOD.replace('source="p2p"', 'source="other"'),
+    GOOD.replace('engine="0"', 'engine="2"'),
+    GOOD.replace(" 1002\n", " 1002.5\n"),
+    GOOD.replace(" 1002\n", " 1002 1000\n"),
+    GOOD.replace(f'{CREATED}{{engine="0",model_name="model",source="disk"}} 1000.002',
+                 f'{CREATED}{{engine="0",model_name="model",source="disk"}} NaN'),
+], ids=["absent", "no-disk", "falling", "duplicate", "unknown", "engine", "fraction", "stale", "created"])
+def test_incomplete_cached_sources_are_unavailable_without_changing_the_prompt_breakdown(bad):
+    pair = snapshot(body([0, 0, 0]) + cached([10] * 5), 0), snapshot(body([11, 0, 992]) + bad, 1)
+    rows = tiers(*pair)
+    assert values(rows) == [None] * 5
+    assert all(row["cause"] == "data_missing" and "vLLM 0.32" in row["action"] for row in rows)
+    assert values(breakdown(*pair)) == [11, 0, 992]
+
+
+def test_unidentified_tier_and_engines_stay_separate():
+    first = cached([0, 0, 0, 0, 5]) + cached([0, 50, 0, 0, 0], 1500, "1")
+    last = cached([0, 0, 0, 0, 25]) + cached([0, 80, 7, 0, 0], 1500, "1")
+    assert values(tiers(snapshot(first, 0), snapshot(last, 1))) == [0, 30, 7, 0, 20]
+    reset = cached([0, 0, 0, 0, 1]) + cached([0, 80, 7, 0, 0], 1500, "1")
+    assert values(tiers(snapshot(first, 0), snapshot(reset, 1))) == [None] * 5
+
+
+def test_cached_sources_spend_the_series_budget_last():
+    target, config = settings()
+    config.metrics_max_series = 4
+    text = cached([1, 2, 3, 4, 5]) + body([1, 2, 3]) + "vllm:prompt_tokens_total 6\n"
+    parsed = telemetry.parse(text, target, config)
+    assert [s["family"] for s in parsed["samples"]] == ["prompt_tokens"] + ["prompt_tokens_by_source"] * 3
+    assert parsed["truncated_families"] == ["prompt_tokens_cached_by_source"]
+    config.metrics_max_series = 9
+    parsed = telemetry.parse(text, target, config)
+    assert len(parsed["samples"]) == 9 and not parsed["truncated_families"]
+
 
 def report_for(*snapshots):
     from tests.test_performance import record, report
@@ -158,4 +285,55 @@ assert.match(section.textContent,/1 \/ 1 telemetry intervals/);
     unavailable = report_for(snapshot(body([40, 960]), 0), snapshot(body([80, 980]), 2))
     render_assertions(unavailable.performance, """
 assert.match($('#performance-tokens').textContent,/Breakdown unavailable/);
+""")
+
+
+def test_saved_report_keeps_cached_sources_server_wide(tmp_path):
+    from giraffe.cli import load_report
+    from giraffe.reporting import write_report
+    from tests.test_performance import summary
+
+    first, last = body([0, 0, 0]), body([11, 0, 992])
+    plain = report_for(snapshot(first, 0), snapshot(last, 2))
+    report = report_for(snapshot(first + cached([0] * 5), 0), snapshot(last + cached([0, 0, 992, 0, 0]), 2))
+    restored = load_report(write_report(report, tmp_path))
+    assert restored.requests[0].cached_prompt_tokens == 960 and restored.requests[0].cache_source is None
+    assert restored.overall == plain.overall and restored.checks == plain.checks
+    sections = summary(restored)["sections"]
+    assert sections["prompt_sources"] == summary(plain)["sections"]["prompt_sources"]
+    rows = sections["cached_prompt_sources"]
+    assert values(rows) == [0, 0, 992, 0, 0]
+    for row in rows:
+        assert CACHED in row["source"] and row["scope"] == "server-wide"
+        assert "1 / 1 telemetry intervals" in row["display_note"]
+        assert row["details"]["selected_window_attribution"] == "not established"
+    data = restored.observations["targets"]["t"]["serving_telemetry"]
+    assert telemetry.derive_server_metrics(data) == data["derived"]
+
+    for key in [key for key in data["derived"] if key.startswith("server_cached_prompt_")]:
+        del data["derived"][key]
+    from giraffe.performance import build_performance
+    older = build_performance(restored, target="t")["targets"][0]
+    assert all("cached_prompt_sources" not in window["sections"] for window in older["summaries"].values())
+    assert "cached_prompt_sources" not in summary(report_for(snapshot("sglang:token_usage 0", 0, "sglang")))["sections"]
+
+
+@pytest.mark.realtime(reason="Mounts measured and missing cached-source panels in the Node UI harness")
+def test_cached_source_panel_sits_beside_the_prompt_breakdown():
+    from tests.test_ui_performance import render_assertions
+
+    first, last = body([0, 0, 0]), body([11, 0, 992])
+    value = report_for(snapshot(first + cached([0] * 5), 0), snapshot(last + cached([0, 992, 0, 0, 0]), 2))
+    render_assertions(value.performance, r"""
+const text=$('#performance-tokens').textContent;
+assert.match(text,/Prompt tokens by source · server-wide[\s\S]*Cached prompt tokens by source · server-wide/);
+assert.match(text,/Restored from RAM \(host pool\)/);
+assert.match(text,/Restored from disk/);
+assert.match(text,/when it admits a request/);
+""")
+    unavailable = report_for(snapshot(first, 0), snapshot(last, 2))
+    render_assertions(unavailable.performance, """
+const text=$('#performance-tokens').textContent;
+assert.match(text,/External KV transfers/);
+assert.match(text,/Breakdown unavailable.*vLLM 0.32/);
 """)

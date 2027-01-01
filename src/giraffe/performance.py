@@ -769,7 +769,7 @@ def _window_summary(report, target, window, records, series, observation, *, mea
         "req/s", "Burst offers are counted separately in the Multi-user results" if with_bursts else
         "Recorded arrival scheduler transitions; distinct from intended concurrency", state="measured" if rates else "not_applicable")
     _bind_existing(report, by_id, window, population, observation, points, put, window_issue=window_issue)
-    source_rows = _server_rows(report, target, window, observation, put, metrics)
+    source_sections = _server_rows(report, target, window, observation, put, metrics)
     _baseline_rows(report, target, window, population, point_rates, put)
     if values_only:
         return metrics
@@ -787,8 +787,7 @@ def _window_summary(report, target, window, records, series, observation, *, mea
                   + tuple(key for key in metrics if key.startswith("mtplx_latest_")),
         "baseline": ("baseline_throughput", "baseline_timing", "baseline_generation", "baseline_quality", "baseline_capacity"),
     }
-    if source_rows:
-        sections["prompt_sources"] = source_rows
+    sections.update(source_sections)
     from .availability import WindowFacts, explain_window, timing_exclusion
     # Both measures require the same proven token arrivals. A retained reply
     # can lack the original stream, so count only exclusions recorded at receipt.
@@ -1011,7 +1010,7 @@ def _counter_coverage(details):
 
 def _server_rows(report, target, window, observation, put, metrics):
     from .speculation import observe_speculation
-    from .telemetry import PROMPT_SOURCES, derive_server_metrics
+    from .telemetry import CACHED_PROMPT_SOURCES, PROMPT_SOURCES, derive_server_metrics
 
     telemetry = observation.get("serving_telemetry", {})
     target_config = next((t for t in report.manifest.get("config", {}).get("targets", []) if t.get("name") == target), {})
@@ -1026,8 +1025,13 @@ def _server_rows(report, target, window, observation, put, metrics):
         fresh = derive_server_metrics(telemetry)
         derived = {**derived, **{key: fresh[key] for key, _, _ in SPEC_DECODE_ROWS
                                 if key not in derived and key in fresh}}
-    prompt_rows = {f"server_prompt_{source}_tokens": label for source, label in PROMPT_SOURCES.items()
-                   if f"server_prompt_{source}_tokens" in derived}
+    source_sections, prompt_rows = {}, {}
+    for section, prefix, sources in (("prompt_sources", "server_prompt", PROMPT_SOURCES),
+                                     ("cached_prompt_sources", "server_cached_prompt", CACHED_PROMPT_SOURCES)):
+        rows = {key: label for source, label in sources.items() if (key := f"{prefix}_{source}_tokens") in derived}
+        if rows:
+            source_sections[section] = tuple(rows)
+            prompt_rows |= rows
     mapping = (
         ("server_ttft", "server_ttft_mean_ms", "TTFT (server-reported)", "ms"),
         ("gpu_utilization", "utilization", "GPU utilization", "%"),
@@ -1111,7 +1115,7 @@ def _server_rows(report, target, window, observation, put, metrics):
             details={**coverage, "selected_window_attribution": "not established"})
     put("websocket_rtt", None, "WebSocket round-trip time", "ms", "Inference transport: HTTP/SSE", state="not_applicable",
         reason="HTTP/SSE requests have no WebSocket round trip.", action="An actual WebSocket transport and request/response timing would be required.")
-    return tuple(prompt_rows)
+    return source_sections
 
 
 def _excess_dispatches(snapshot):
