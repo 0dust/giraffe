@@ -8,6 +8,7 @@ import pytest
 from giraffe.load_test import test_points as load_points
 from giraffe.models import CheckResult, RequestRecord
 from giraffe.reporting import compare_baseline
+from giraffe.run_wire import api_report
 from tests.test_concurrent_load import configuration
 from tests.test_web import report as empty_report
 
@@ -197,7 +198,7 @@ for(const filter of ['all','with_warnings','without_warnings']){
   }
 }
 assert(resultsSections().some(section=>section[0]==='load-acceptance'));
-""".replace("VALUE", json.dumps(compared.model_dump(mode="json")))
+""".replace("VALUE", json.dumps(api_report(compared)))
         .replace("MISSING", json.dumps(missing_current)))
 
 

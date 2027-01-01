@@ -147,7 +147,10 @@ run lacks or has invalid evidence, the matching `_unknown`, `_missing` or
 defaults are filled in. For `cancellation_grading_differs`, differing grading
 versions or missing or invalid required grading withhold only the affected
 target's cancellation comparisons. Runs with the same valid grading version can
-compare different cancellation results.
+compare different cancellation results. For `grading_differs`, only results that
+depend on those answers are withheld: correctness rates, Load acceptance decided
+by correctness, and every Multi-user result, because Multi-user counts a wrong
+answer as an error. Timing and error comparisons for other checks still apply.
 When several items (turns, users, requests, recovery phases) are compared, a
 difference confirmed on both runs for any item wins over missing evidence on
 another: the code is `_differs`. Only with no confirmed difference does missing
@@ -210,6 +213,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
 | `cancellation_grading_differs` | `not_comparable` | Required cancellation grading versions differ or the grading is missing or invalid. |
+| `grading_differs` | `not_comparable` | Compared answers were graded under different rules; rerun the side with the older rules (`side`). |
 | `answer_scoring_differs` | `not_comparable` | Answer scoring rules differ and the older run left repeated-text replies unscored; rerun the older side (`side`). |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |

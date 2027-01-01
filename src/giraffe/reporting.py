@@ -1570,6 +1570,25 @@ def _server_limited_load(point):
                 and not point.get("concurrency_reason"))
 
 
+_GRADING_DIFFERS = "Answer grading rules differ between the runs."
+
+
+def _changed_grading(report: RunReport, baseline: RunReport) -> tuple[set[str], str]:
+    """Scorers whose grading revision differs, and the run with the older one. Unrecorded revisions are 1."""
+    current, old = (run.manifest.get("grading_versions", {}) for run in (report, baseline))
+    changed = {scorer for scorer in current.keys() | old.keys() if current.get(scorer, 1) != old.get(scorer, 1)}
+    older = "current" if any(current.get(scorer, 1) < old.get(scorer, 1) for scorer in changed) else "baseline"
+    return changed, older
+
+
+def _grades_differ(changed: set[str], records: list[RequestRecord]) -> bool:
+    """Whether any of these grades came from a scorer whose revision differs between the runs."""
+    return any(record.score is not None and (evaluation := record.evaluation) is not None
+               and (evaluation.scorer in changed
+                    or evaluation.must_not_contain is not None and "none" in changed)
+               for record in records)
+
+
 def _compare_load_tests(
     report: RunReport, baseline: RunReport, target: str, reasons: list[str],
 ) -> dict[str, Any] | None:
@@ -1694,6 +1713,21 @@ def _compare_load_tests(
     def server_reason(point):
         return _server_limited_text(point)
 
+    def without_grades(run, point, shapes):
+        """The point's verdict once groups in these shapes lose results that rest on their grades."""
+        settings = run.manifest.get("effective_checks", {}).get("load") or run.manifest["config"].get("load_test") or {}
+        graded_pass = settings.get("pass_criteria", {}).get("min_correct_percent", 100) > 0
+        groups = point.get("groups", [])
+        kept = [group for group in groups if group["shape"] not in shapes or not (
+            group["status"] == "pass" and graded_pass or group.get("reason_code") == "correctness")]
+        if len(kept) == len(groups) or point.get("status") not in {"pass", "fail"}:
+            return point
+        failure = next((group for group in kept if group["status"] == "fail"), None)
+        if failure:
+            return {**point, "reason": failure.get("reason"), "reason_code": failure.get("reason_code")}
+        return {**point, "status": "inconclusive", "reason": _GRADING_DIFFERS, "reason_code": "grading_differs"}
+
+    changed_grading, _ = _changed_grading(report, baseline)
     current_points, old_points = points(current), points(old)
     for cohort in dict.fromkeys([*old_points, *current_points]):
         point, previous = current_points.get(cohort), old_points.get(cohort)
@@ -1722,6 +1756,15 @@ def _compare_load_tests(
             old_shapes = {g["shape"] for g in previous.get("groups", [])}
             if current_shapes and old_shapes and current_shapes != old_shapes:
                 work_reason, work_difference = "Result-group shapes differ.", _WORK_DIFFERS
+            if not work_reason and changed_grading:
+                shapes = {shape for shape in current_shapes | old_shapes if _grades_differ(
+                    changed_grading, [r for r in current_work + old_work if (r.load_point or {}).get("shape") == shape])}
+                recorded = before, after
+                previous, point = without_grades(baseline, previous, shapes), without_grades(report, point, shapes)
+                before, after = acceptance(previous), acceptance(point)
+                row.update(baseline_acceptance=before, current_acceptance=after)
+                if (before, after) != recorded:
+                    row.update(reason_code="grading_differs", unmatched=_GRADING_DIFFERS)
             if work_reason:
                 row.update(acceptance_change=states.LOAD_ACCEPTANCE_WORK_CHANGED, reason=work_reason,
                            comparability=states.BASELINE_NOT_COMPARABLE if work_difference == _WORK_DIFFERS
@@ -1757,7 +1800,8 @@ def _compare_load_tests(
             elif mix_changed and not before == after == "pass":
                 row["unmatched"] = "Request mix shifted by more than 10 percentage points."
         # A gain or loss is already decided. Only a baseline whose records confirm it sent nothing leaves no level to verify.
-        if (row.get("unmatched") and row["status"] == "inconclusive" and previous
+        # Different grading rules are a target reason, with their own advice.
+        if (row.get("unmatched") not in {None, _GRADING_DIFFERS} and row["status"] == "inconclusive" and previous
                 and (previous.get("dispatched") or records_for(baseline, previous) is None)):
             result["unmatched_levels"] += 1
         result["points"].append(row)
@@ -3347,6 +3391,7 @@ def _unscored_by_older_rules(run: RunReport) -> dict[str, RequestRecord]:
 
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
+    from .answer_changes import answer_changes, saved_answers
     from .gateway_policy import VERSION as POLICY_VERSION
 
     result = report.model_copy(deep=True)
@@ -3359,6 +3404,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     threshold = float(limits.get("regression_percent", 20))
     rate_threshold = float(limits.get("regression_rate_points", 5))
     old_config = baseline.manifest.get("config", {})
+    changed_grading, older_grading = _changed_grading(report, baseline)
     access_only = all(
         isinstance(checks := cfg.get("checks"), list) and "gateway_access" in checks
         and not any(_uses_shared_request_options(cfg, check) for check in checks)
@@ -3391,13 +3437,13 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                   "Gateway attribution compares qualified identity and token outcomes without a confidence interval. "
                   "Gateway policy acceptance compares qualified observations under matching declarations without timing inference.",
     }
-    timed_records, old_timed_records = defaultdict(list), defaultdict(list)
+    current_by_target, baseline_by_target = defaultdict(list), defaultdict(list)
+    for record in report.requests:
+        current_by_target[record.target].append(record)
+    for record in baseline.requests:
+        baseline_by_target[record.target].append(record)
+    answer_runs = {"current_run": saved_answers(report), "baseline_run": saved_answers(baseline)}
     current_ids, old_ids = (Counter(record.id for record in run.requests) for run in (report, baseline))
-    if any(record.prefill is not None for record in report.requests):
-        for record in report.requests:
-            timed_records[record.target].append(record)
-        for record in baseline.requests:
-            old_timed_records[record.target].append(record)
 
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
@@ -3560,9 +3606,14 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         user_details = []
         older_scoring_sides = {check: side for side, records in older_unscored.items()
                                for record in records.values() if record.target == name for check in record.check_ids}
-        # A wrong multi-user answer is also a request error, so its delivery rows depend on scoring too.
+        regraded_checks = set()
+        # Multi-user counts a wrong answer as an error, so grades reach every row, including timing.
+        if not target_reasons and _grades_differ(changed_grading, [
+                record for record in current_by_target[name] + baseline_by_target[name]
+                if "multi_user" in record.check_ids]):
+            regraded_checks.add("multi_user")
         user_rows, user_reasons = ([], []) if "multi_user" in older_scoring_sides else _compare_user_delivery(
-            report, baseline, name, target_reasons, threshold, slot_changes, details=user_details)
+            report, baseline, name, target_reasons or sorted(regraded_checks), threshold, slot_changes, details=user_details)
         rows.extend(user_rows)
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
         # Optional observations and checks without inference/acceptance cohorts
@@ -3574,6 +3625,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         }
         load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
                       if "load" not in non_verdict_checks else None)
+        if any(row.get("reason_code") == "grading_differs" for row in (load_tests or {}).get("points", [])):
+            regraded_checks.add("load")
         load_exclusions = []
         observed_outputs = []
         load_points = {label: {point['id']: point for check in run.checks
@@ -3612,7 +3665,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 if check == "gateway_policy":
                     continue
                 if (check in non_verdict_checks or (check == "cancellation" and cancellation_reason)
-                        or (check == "multi_user" and check in older_scoring_sides)):
+                        or (check == "multi_user" and (check in regraded_checks or check in older_scoring_sides))):
                     continue
                 current_records = current_groups.get((check, scenario), [])
                 old_records = old_groups.get((check, scenario), [])
@@ -3776,6 +3829,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                         warnings.append({"code": code, "message": message})
                         if not preserve_failure or row["status"] != "fail":
                             row["status"] = "inconclusive"
+                    if metric == "correctness_rate" and _grades_differ(changed_grading, current_records + old_records):
+                        regraded_checks.add(check)
+                        warn("grading_differs", _GRADING_DIFFERS)
                     if split_histories_unmatched:
                         warn("input_work_changed", "Request histories differ or are missing; timing requires matching histories.")
                     elif (metric_input_changed or metric_live_inputs) and timing_metric in TIMING_METRICS:
@@ -3905,6 +3961,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         if cancellation_reason:
             _comparison_reason(target_reasons, target_details, cancellation_reason,
                                "cancellation_grading_differs", side=cancellation_side)
+        if regraded_checks:
+            _comparison_reason(target_reasons, target_details,
+                               f"{_GRADING_DIFFERS} Rerun the {older_grading} run to compare graded results.",
+                               "grading_differs", side=older_grading)
         target_reasons.extend(user_reasons)
         for text in dict.fromkeys(slot_changes.values()):
             _comparison_reason(target_reasons, target_details, text, "user_slots_differs")
@@ -4060,9 +4120,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                      or any(load_tests.get("summary_counts", {}).get(change) for change in (states.LOAD_ACCEPTANCE_GAINED, states.LOAD_ACCEPTANCE_LOST)))):
             summary += " " + load_tests["reason"]
         if excluded:
-            summary += f" {excluded} metric(s) not comparable (low samples, undefined values or uncertain attribution); see comparison details."
+            causes = "low samples, undefined values" + (", different grading rules" if regraded_checks else "") + " or uncertain attribution"
+            summary += f" {excluded} metric(s) not comparable ({causes}); see comparison details."
         if (status == "inconclusive" and not identity_reasons
-                and set(missing_checks) - {"gateway_access", "gateway_attribution"}):
+                and set(missing_checks) - {"gateway_access", "gateway_attribution"} - regraded_checks):
             summary += (f" To conclude, collect at least {minimum} measured samples per metric in both the current and baseline runs,"
                         " using the same workload and settings; rerun longer if variation remains uncertain.")
         entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
@@ -4087,7 +4148,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             return reason, "endpoint_traffic_differs" if reason is None else None
 
         request_timings, timing_exclusions = _request_timings(
-            timed_records[name], old_timed_records[name], traffic,
+            current_by_target[name], baseline_by_target[name], traffic,
             settings_differ=bool(identity_reasons) or any(
                 detail["code"] not in {"evaluation_failed", "judge_incomplete"}
                 for detail in reason_details.values()
@@ -4124,6 +4185,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             _load_point_comparability(load_tests)])
         if load_tests is not None:
             entry["load_test"] = load_tests
+        if changes := answer_changes(current_by_target[name], baseline_by_target[name], **answer_runs):
+            entry["answer_changes"] = changes
         comparison["targets"].append(entry)
         result.checks.append(CheckResult(
             id="baseline", target=name, title="Baseline comparison", required=True,
@@ -4136,6 +4199,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             reasons=baseline_reasons,
         ))
         rc.check_reasons(result.checks[-1])
+    current_names = {entry["target"] for entry in comparison["targets"]}
+    removed = [{"target": name, "answer_changes": changes} for name in old_targets if name not in current_names
+               and (changes := answer_changes([], baseline_by_target[name], **answer_runs))]
+    if removed:
+        comparison["baseline_only_answer_changes"] = removed
     baseline_checks = [check for check in result.checks if check.id == "baseline"]
     comparison["status"] = overall_status(baseline_checks)
     comparison["comparability"] = states.worst_baseline_comparability([
@@ -4714,6 +4782,10 @@ def _public_prefill_rates(rows):
 
 def comparison_target_for_display(target: dict) -> dict:
     """Project saved comparison diagnostics and expand a recorded URL reason."""
+    if changes := target.get("answer_changes"):
+        from .answer_changes import describe_answer_changes
+
+        target = {**target, "answer_changes": describe_answer_changes(changes)}
     if "request_timings" in target or "request_timing_exclusions" in target:
         target = dict(target)
         if timings := _public_request_timings(target.pop("request_timings", None)):
@@ -4966,6 +5038,10 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
     if improvement := _improvement_sentence([(display, row) for _, display, _, row in rows], list(unique.values())):
         result["improvement"] = improvement
+    from .answer_changes import total_answer_changes
+
+    if changes := total_answer_changes(baseline):
+        result["answer_changes"] = changes
     return result
 
 
@@ -5175,6 +5251,7 @@ def write_comparison_report(report: RunReport, directory: Path, *, max_run_stora
     Baseline snapshots may share the original inode. Atomic replacement preserves
     those snapshots, and a comparison never discards existing request evidence.
     """
+    report = report.model_copy(update={"baseline": sanitize(report.baseline, bounded=False)})
     if max_run_storage and _json_size(report) > max_run_storage:
         raise OSError(errno.ENOSPC, "Comparison exceeds the per-run storage limit")
     directory = Path(directory)

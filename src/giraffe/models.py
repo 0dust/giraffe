@@ -2603,6 +2603,8 @@ class ConfigDraft(SavedConfig):
 
 class RequestSpec(Model):
     model_config = ConfigDict(hide_input_in_errors=True)
+    # Where the question starts in a generated prompt, and what else identifies it.
+    _generated_question: tuple[int, dict[str, str | int]] | None = PrivateAttr(default=None)
     _gateway_access_credential_digest: bytes | None = PrivateAttr(default=None)
     identity: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
         description="Explicit gateway probe identity. Probes retain numeric response evidence, not response text.")
@@ -2955,11 +2957,12 @@ class RequestRecord(PersistedModel):
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message", "answer_tokens",
-                     "reasoning_off"):
+                     "error_code", "exception_class", "server_message", "answer_tokens", "reasoning_off",
+                     "question_version", "response_constraints_sha256", "answer_checked", "answer_occurrence"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
+    _generated_question: tuple[int, dict[str, str | int]] | None = PrivateAttr(default=None)
     _request_slot: int | None = PrivateAttr(default=None)
     _budget_exempt: bool = PrivateAttr(default=False)
     _budget_exemption: str | None = PrivateAttr(default=None)
@@ -3131,6 +3134,10 @@ class RequestRecord(PersistedModel):
     answer_hash: str | None = None
     request_hash: str | None = None
     history_hash: str | None = None
+    question_version: str | None = None
+    response_constraints_sha256: str | None = None
+    answer_checked: bool | None = None
+    answer_occurrence: int | None = None
     cached_prompt_tokens: int | None = None
     cache_source: str | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)

@@ -682,6 +682,35 @@ def comparison_verdict_label(status: str) -> str:
     return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
 
 
+ANSWER_CHANGE_LIST_LIMIT = 10
+ANSWER_CHANGE_LABELS = {"correct_to_incorrect": "correct → incorrect", "incorrect_to_correct": "incorrect → correct",
+                        "mixed": "mixed"}
+
+
+def answer_change_lines(targets: list[dict]) -> list[SectionLine]:
+    """Which questions changed, for ``giraffe compare``."""
+    lines: list[SectionLine] = []
+    for target in targets:
+        changes, baseline_only = target["answer_changes"], target["baseline_only"]
+        name = target["target"] if len(targets) > 1 or baseline_only else ""
+        lines.append((0, titled(name, "Baseline only" if baseline_only else "", changes["headline"])))
+        lines.extend((1, text) for text in (changes["chance_text"], changes["coverage_text"], changes["candidate_text"],
+                                            changes["coverage_rerun"], *changes["unmatched_reasons"]) if text)
+        for direction, label in ANSWER_CHANGE_LABELS.items():
+            questions = changes["changes"][direction]
+            for question in questions[:ANSWER_CHANGE_LIST_LIMIT]:
+                attempt = question["attempts"][0]
+                scope = " · ".join(dict.fromkeys((CHECK_NAMES.get(attempt["check"], attempt["check"]), attempt["label"])))
+                before, after = (f"{question[side]['correct']}/{question[side]['total']}" for side in ("baseline", "current"))
+                lines.append((1,
+                    f"{label} · {question['fixture_id']} · {before} → {after} correct · {scope}"
+                    f"{' · representative requests' if attempt.get('representative') else ''}"
+                    f" · baseline {attempt['baseline_id']} → current {attempt['current_id']}"))
+            if (more := len(questions) - ANSWER_CHANGE_LIST_LIMIT) > 0:
+                lines.append((1, f"{more} more in the --output-format json result."))
+    return lines
+
+
 def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
     """Render the public Prefill rate comparison rows shared by run and compare."""
     lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
@@ -733,6 +762,11 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                          + (f"; {row['samples']}" if row["metric"] in _CACHE_SPLIT_METRICS else "")))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
+    if changes := comparison.get("answer_changes"):
+        lines.append((0, changes["headline"]))
+        lines.extend((1, changes[key]) for key in ("coverage_text", "candidate_text", "coverage_rerun") if changes[key])
+        path = summary.html_path or summary.json_path
+        lines.append((1, f"Answer change details: {path.resolve() if path else 'the saved report'}"))
     for target in data["targets"]:
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))

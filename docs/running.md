@@ -682,6 +682,34 @@ correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
 
+**Answer changes** show which questions changed grade. Two runs can both get
+five of six questions right and miss different ones. The rates match, and the
+comparison still shows one question lost and one gained. Answer changes never
+affect verdicts or exit codes. See [issue #293](https://github.com/0dust/giraffe/issues/293).
+
+Giraffe pairs attempts that asked the same question in the same role at the
+same planned position, with the same task constraints and grading rules.
+Token limits, concurrency and arrival rate can differ. A question counts once,
+however many times it was asked, and its row shows how many of the paired
+attempts were correct in each run, such as `2/2 → 0/2`. A question that both
+lost and gained attempts is **mixed**. Attempts that cannot be paired are
+counted with the reason. A question is **not fully compared** when its compared
+attempts show no change but both runs hold others that could not be paired.
+Repeats sent in different numbers pair only when each run graded them all alike.
+
+Models can answer the same question differently from run to run. Giraffe runs
+an exact sign test on the questions lost and gained, and says when random
+variation could explain the split. It omits this note when interchangeable
+(concurrent) repeats were left out. Extra scheduled repeats that only one run
+made do not affect it. To separate a real change from chance, ask each question
+several times or set temperature to 0.
+
+Reports from older versions lack the identity needed for pairing. Giraffe
+names the run to repeat. Baseline evidence opens from the named snapshot, or
+from the matching run in History if the snapshot was deleted or replaced.
+`giraffe compare` lists up to 10 questions per target and direction. Use
+`--output-format json` for all of them under `answer_changes`.
+
 #### Established improvements
 
 A measurement is marked **Improvement detected** when its whole 95% interval is better

@@ -45,6 +45,7 @@ const runViewEnv={get document(){return document;},get window(){return window;},
 // Server reads for the run report: the same endpoints and JSON shapes the report always used.
 const runViewData={
   loadPerformance:(target,window)=>{const params=Object.entries({target,window}).filter(([,value])=>value!=null).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&');return api(`${runPath(state.detail.id)}/performance${params?'?'+params:''}`);},
+  loadBaselineRequest:id=>api(`${runPath(state.detail.id)}/baseline-requests/${encodeURIComponent(id)}`),
   loadRequest:id=>api(`${runPath(state.detail.id)}/requests/${encodeURIComponent(id)}`),
   loadConditionRequests:({conditionId,target,status,page,pageSize})=>api(`${runPath(state.detail.id)}/conditions/${encodeURIComponent(conditionId)}/requests?${Object.entries({target,status,page,page_size:pageSize}).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&')}`),
   loadFindingEvidence:ids=>ids.map(id=>runViewData.loadRequest(id))};

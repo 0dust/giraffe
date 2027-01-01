@@ -495,7 +495,7 @@ class CaptureRun:
     def finish_condition(self, target, scenario, *args, **kwargs):
         self.finished.append(scenario)
 
-    async def request(self, target, client, request, *, on_start=None):
+    async def request(self, target, client, request, *, on_start=None, finalize_record=None):
         from giraffe.models import RequestRecord
 
         if on_start:

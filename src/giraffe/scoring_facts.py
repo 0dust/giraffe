@@ -1,8 +1,49 @@
 """Bounded, private scoring evidence for saved-report availability explanations."""
+import hashlib
+import json
 from collections import Counter
+from typing import Any
 
 
 SCORERS = frozenset({"none", "exact", "contains", "choice", "json", "tool", "judge", "label"})
+
+# These options may change the reply to the same task. Any other option, including one
+# Giraffe does not know, can constrain the question or the allowed answers.
+_EXECUTION_OPTIONS = frozenset({
+    "model", "messages", "stream", "max_tokens", "max_completion_tokens", "n",
+    "min_tokens", "min_new_tokens", "max_new_tokens", "ignore_eos",
+    "stop", "stop_token_ids", "include_stop_str_in_output", "stop_regex",
+    "temperature", "top_p", "top_k", "min_p", "typical_p", "seed",
+    "frequency_penalty", "presence_penalty", "repetition_penalty",
+    "logprobs", "top_logprobs", "prompt_logprobs", "return_token_ids", "return_prompt_text",
+    "cache_salt", "prompt_cache_key", "prompt_cache_retention",
+})
+_STREAM_TELEMETRY_OPTIONS = frozenset({"include_usage", "continuous_usage_stats", "include_obfuscation"})
+
+
+def _schema_order(value: Any) -> Any:
+    """Keep the order of schema properties, which can determine the generated text."""
+    if isinstance(value, dict):
+        return {key: [[name, _schema_order(item)] for name, item in child.items()]
+                if key == "properties" and isinstance(child, dict) else _schema_order(child)
+                for key, child in value.items()}
+    return [_schema_order(item) for item in value] if isinstance(value, list) else value
+
+
+def response_constraint_digest(options: dict[str, Any]) -> str:
+    """Fingerprint the options that define the task, as sent. "-" means there were none."""
+    selected = {key: value for key, value in options.items() if key not in _EXECUTION_OPTIONS and value is not None}
+    if "truncate_prompt_tokens" not in selected:
+        selected.pop("truncation_side", None)
+    if isinstance(stream_options := selected.get("stream_options"), dict):
+        selected["stream_options"] = {key: value for key, value in stream_options.items()
+                                      if key not in _STREAM_TELEMETRY_OPTIONS}
+        if not selected["stream_options"]:
+            del selected["stream_options"]
+    if not selected:
+        return "-"
+    return hashlib.sha256(json.dumps(_schema_order(selected), sort_keys=True).encode()).hexdigest()
+
 
 def _score_message_code(message):
     from .fixtures import REFUSAL_SCORE_MESSAGE

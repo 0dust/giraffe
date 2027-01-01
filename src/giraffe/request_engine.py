@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
+from functools import partial
 from typing import TYPE_CHECKING, Callable
 
 import httpx
@@ -849,6 +850,7 @@ async def request(
                         "transport_timeout", "request_deadline",
                     })))
         record.intentional = intentional
+        record.answer_checked = spec.answer_checked
         record_engine_reasons(record)
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
                 and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
@@ -981,6 +983,10 @@ async def request(
                     logger.exception("Could not persist terminal request %s", record.id)
 
 
+def record_occurrence(cycle: int, record: RequestRecord) -> None:
+    record.answer_occurrence = cycle
+
+
 async def group(run: _Run, target, client, specs, scenario, count=None, concurrency=1, checks=()):
     count = count if count is not None else run.config.samples
     workload = specs[0].workload if specs else {}
@@ -1014,7 +1020,8 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
                     spec.workload = {**spec.workload, "request_index": index, "concurrency": concurrency}
                 try:
                     results[index] = await run.request(
-                        target, client, spec, request_parameters=request_parameters)
+                        target, client, spec, request_parameters=request_parameters,
+                        finalize_record=partial(record_occurrence, index // len(specs)))
                 except BaseException:
                     failed = True
                     current = asyncio.current_task()

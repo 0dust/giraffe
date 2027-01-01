@@ -18,6 +18,7 @@ from typing import Callable
 from fastapi import HTTPException
 
 from giraffe import states, storage
+from giraffe.answer_changes import answer_change_targets
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
@@ -157,7 +158,9 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
 
 def public_request_record(record: RequestRecord) -> dict:
     """Full request evidence for the browser and the portable report."""
-    return record.model_dump(mode="json", exclude={"prefill_prompt_counts", "prefill_build", "prefill_build_sha256"})
+    return record.model_dump(mode="json", exclude={
+        "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
+        "question_version", "response_constraints_sha256", "answer_checked", "answer_occurrence"})
 
 
 def api_report(report: RunReport) -> dict:
@@ -165,6 +168,9 @@ def api_report(report: RunReport) -> dict:
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
         baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+        if "baseline_only_answer_changes" in baseline:
+            baseline["baseline_only_answer_changes"] = [
+                target for target in answer_change_targets(report.baseline) if target["baseline_only"]]
     prefill = prefill_for_display(report)
     for check in result["checks"]:
         if check["id"] == "prefill" and check["target"] in prefill:

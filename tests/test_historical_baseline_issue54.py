@@ -157,7 +157,13 @@ async def test_web_saved_baseline_comparison_persists_completed_run(version, tmp
             assert_ineligible(persisted, VERSION_REASON)
         else:
             assert baseline_check(persisted).status == "pass"
-        assert detail["report"]["baseline"] == persisted.baseline
+        wire, stored = detail["report"]["baseline"], persisted.baseline
+        changes, = (target.pop("answer_changes") for target in wire["targets"])
+        recorded, = (target.pop("answer_changes") for target in stored["targets"])
+        assert wire == stored
+        assert changes == {**changes, **recorded}
+        assert changes["scorable"] == {"baseline": 8, "current": 8} and changes["attempts"]["paired"] == 0
+        assert "Rerun the baseline target and the current target" in changes["coverage_rerun"]
         assert (await client.get(f"/api/runs/{identifier}/report.json")).status_code == 200
         row = next(item for item in (await client.get("/api/runs")).json()["runs"]
                    if item["id"] == identifier)

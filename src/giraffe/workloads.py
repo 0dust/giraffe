@@ -17,6 +17,7 @@ from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, Che
 from giraffe.models import _check_config
 from giraffe.question_data import data, pack
 from giraffe.question_templates import fragment, template
+from giraffe.request_engine import record_occurrence
 from giraffe.response_evaluation import context_rejection as _context_rejection
 from giraffe.response_evaluation import serving_failure as _serving_failure
 from giraffe.session_sampling import session_prompt, session_value
@@ -150,7 +151,8 @@ def prefix_requests(config, *, nonce=lambda: uuid.uuid4().hex):
                 _CONTROL_SENTENCE.format(subject=rng.choice(_CONTROL_SUBJECTS), color=rng.choice(_CONTROL_COLORS))
                 for _ in range(len(prefix) // 18 + 1)
             )
-            matched = (_PREFIX_NONCE.format(nonce=nonce()) + matched)[:len(prefix)]
+            independent_nonce = _PREFIX_NONCE.format(nonce=nonce())
+            matched = (independent_nonce + matched)[:len(prefix)]
             prompt = prefix_trial_prompt(len(prefix), prefix if kind == "shared" else matched, index=index)
             request = spec(
                 prompt,
@@ -164,6 +166,10 @@ def prefix_requests(config, *, nonce=lambda: uuid.uuid4().hex):
                 cache_state="first unique use is not proof of empty server cache",
             )
             request.options = deterministic_options(config, request.options)
+            request._generated_question = (len(shared_nonce if kind == "shared" else independent_nonce), {
+                "generator": "prefix.v1", "variant": kind, "trial": index, "prefix_chars": settings.prefix_chars,
+                "nonce_template": _PREFIX_NONCE,
+            })
             yield request
     history = []
     for turn in range(settings.history_turns):
@@ -554,7 +560,7 @@ async def tools(run, target, client):
         planned[condition_id] += case.planned
         run.plan_condition(target.name, case.scenario, planned=planned[condition_id],
                            planned_kind="upper_bound" if case.kind == "conversation" else "exact")
-    answered, given_up = set(), set()
+    answered, given_up, attempts = set(), set(), Counter()
     try:
         for case in tool_schedule(config, given_up):
             if not run.allowed(target.name):
@@ -563,7 +569,9 @@ async def tools(run, target, client):
             if case.kind == "conversation":
                 record = await run_conversation(run, target, client, case.fixture, case.mode)
             else:
-                record = await run.request(target, client, tool_request(config, case))
+                record = await run.request(target, client, tool_request(config, case), finalize_record=partial(
+                    record_occurrence, attempts[case.scenario]))
+                attempts[case.scenario] += 1
             if record is None:
                 continue
             if not got_no_answer(record):

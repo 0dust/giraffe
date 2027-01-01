@@ -3429,6 +3429,30 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Unknown request")
         return run_wire.public_request_record(record)
 
+    @app.get("/api/runs/{identifier}/baseline-requests/{request_id}")
+    def baseline_request_evidence(identifier: str, request_id: str):
+        directory = _directory(root, identifier)
+        comparison = _report(directory / "report.json").baseline
+        if comparison is None:
+            raise HTTPException(404, "This run has no baseline")
+        run_id, baseline = comparison["run_id"], None
+        if snapshot_id := comparison.get("saved_baseline_id") or metadata(directory).get("baseline_id"):
+            with contextlib.suppress(HTTPException):
+                baseline = _report(_directory(baseline_root, snapshot_id) / "report.json")
+        # A named snapshot can be deleted or replaced by another run after the comparison.
+        if baseline is None or baseline.run_id != run_id:
+            matches = [row["id"] for row in list_runs_saved({})["runs"] if row.get("run_id") == run_id]
+            baseline = _report(_directory(root, matches[0]) / "report.json") if len(matches) == 1 else None
+        record = next((record for record in baseline.requests if record.id == request_id), None) if baseline else None
+        if record is not None:
+            observed = (baseline.observations.get("targets") or {}).get(record.target) or {}
+            return {"record": run_wire.public_request_record(record),
+                    "conditions": [{key: row.get(key) for key in ("condition", "planned", "started")}
+                                   for row in observed.get("conditions") or ()
+                                   if row["condition"]["id"] == record.condition_id],
+                    "retention": baseline.manifest.get("config", {}).get("retention")}
+        raise HTTPException(404, "Baseline request evidence is unavailable")
+
     @app.get("/api/runs/{identifier}/conditions/{condition_id}/requests")
     async def condition_requests(identifier: str, condition_id: str, status: str | None = None,
                                  page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=50),

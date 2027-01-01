@@ -39,6 +39,7 @@ from .caps import (
 from giraffe.message_content import IMAGE_DATA_OMITTED, ImageData, without_quoted_images
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, ReasoningOff, ReasoningOffResult, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
+from .scoring_facts import response_constraint_digest
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.token_comparison import answer_tokens, compares_tokens, separate_ids
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
@@ -2139,6 +2140,11 @@ class LLMClient:
                                   reasoning_seen=reasoning_seen,
                                   reasoning_reads_truncated=reasoning_reads_truncated)
             observe("terminal")
+            if spec.answer_checked:
+                record.response_constraints_sha256 = response_constraint_digest(request_options)
+                # Truncation can remove part of the question, so only the exact messages identify it.
+                if "truncate_prompt_tokens" not in request_options:
+                    record._generated_question = spec._generated_question
             if spec.identity is not None:
                 from .identities import discard_identity_response
                 discard_identity_response(record)

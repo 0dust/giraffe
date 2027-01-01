@@ -203,6 +203,7 @@ async def run_window(run, target, client, settings, load_settings, calibration, 
             sequence += 1
             spec.check_ids = ["multi_user"]
             spec.load_point = None
+            spec.workload.pop("cancellation_role", None)  # A custom fixture can carry its own.
             spec.workload.update(user_id=user["user_id"], population=window["population"],
                 profile=user["profile"], scenario=window["scenario"], phase=window["phase"],
                 window_id=scenario, request_sequence=sequence,
