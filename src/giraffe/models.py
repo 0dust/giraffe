@@ -3409,6 +3409,11 @@ class RunReport(PersistedModel):
     def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
         return set()
 
+    @cached_property
+    def _published_identity(self) -> list[int] | None:
+        # The storage.report_identity of the report.json write_report published for this report.
+        return None
+
     schema_version: str = CURRENT_SCHEMA
     suite_version: str = __version__
     run_id: str

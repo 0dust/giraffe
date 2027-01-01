@@ -26,6 +26,7 @@ CLASS_CODES = {rc.REQUEST_FAILED, rc.TRANSPORT_TIMEOUT, rc.NOT_PREPARED, rc.CLIE
 NOT_REQUEST_RECORDS = {
     ("logprobs.py", "self"),        # LogprobCollector.error, an evidence outcome
     ("storage.py", "self"),         # run lock holder
+    ("storage.py", "fields"),       # run metadata dict
     ("storage.py", "target"),       # run metadata dict
     ("web.py", "work"),             # run metadata dict
     ("web.py", "meta"),             # run metadata dict

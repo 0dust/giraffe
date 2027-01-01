@@ -44,13 +44,13 @@ if _required_modules_available():
     import yaml
     from pydantic import ValidationError
 
-    from giraffe.stop_cause import StopSignal, cause_of, finished_fields, stopping_fields
+    from giraffe.stop_cause import StopSignal, cause_of, final_stop_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
     from giraffe.models import ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.message_content import without_pack_images
-    from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
-    from giraffe.resources import PhaseSampler, SAMPLING
+    from giraffe.storage import DEFAULT_LIMITS, Heartbeat, final_run_metadata, format_size as _disk_size, published_report_identity
+    from giraffe.resources import PhaseSampler, with_export_peaks
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
                                     load_configuration, load_report, parser, reject_removed_command, report_file)
 else:
@@ -549,9 +549,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     def emit(outcome: str, exit_code: int, **details) -> None:
         if directory is not None and kind in {"run", "cold-start", "try-example"} and "stop_kind" not in details:
-            cause = cause_of(report) or cause_of({"stop_cause": latest_cause})
-            reason = report.abort_reason if report is not None else cause.text if cause else None
-            details = {**finished_fields(cause, reason), **details}
+            details = {**final_stop_fields(report, latest_cause), **details}
 
         if "request_counts" in details:
             details["request_counts"] = known_request_counts(details["request_counts"])
@@ -583,9 +581,7 @@ def _main(argv: list[str] | None = None) -> int:
             if interruption_finalized:
                 return states.EXIT_CODE_CANCELLED
             interruption_finalized = True
-            cause = cause_of(report) or cause_of({"stop_cause": latest_cause})
-            reason = report.abort_reason if report is not None else cause.text if cause else None
-            fields = finished_fields(cause, reason)
+            fields = final_stop_fields(report, latest_cause)
             try:
                 logger.exception("CLI run stopped", extra={"giraffe_file_only": True})
             except (OSError, KeyboardInterrupt, asyncio.CancelledError):
@@ -599,13 +595,13 @@ def _main(argv: list[str] | None = None) -> int:
                 try:
                     if report is not None and (published or _report_published(directory, report)):
                         recovered = bool(report.observations.get("interrupted"))
-                        save_state(states.RUN_INTERRUPTED if recovered
-                                   else states.RUN_COMPLETED, preserve_terminal=True,
-                                   run_id=report.run_id, finished_at=report.finished_at, **fields,
-                                   **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}))
+                        save_state(preserve_terminal=True, **final_run_metadata(
+                            report, state=states.RUN_INTERRUPTED if recovered else states.RUN_COMPLETED,
+                            error=export_warning, error_kind=export_warning_kind,
+                            identity=published_report_identity(directory, report)))
                     else:
-                        save_state(states.RUN_INTERRUPTED, preserve_terminal=True,
-                                   finished_at=datetime.now(timezone.utc).isoformat(), **fields)
+                        # The unsaved report's run ID stays out, so recovery still sees a row to complete.
+                        save_state(preserve_terminal=True, **final_run_metadata(state=states.RUN_INTERRUPTED, stop=fields))
                 except (OSError, KeyboardInterrupt, asyncio.CancelledError):
                     pass
             try:
@@ -1274,6 +1270,7 @@ def _main(argv: list[str] | None = None) -> int:
             console = _console()
             console.write(run_header_lines(config, console.term), separate=True)
         from giraffe.reporting import _retained, compare_baseline, report_write_warning, save_failure_summary, write_report
+        from giraffe.storage import automatic_cleanup, update_metadata
 
         cancelled = None
         live = None
@@ -1331,27 +1328,15 @@ def _main(argv: list[str] | None = None) -> int:
                 except BaseException as error:
                     logger.exception("CLI run could not finish")
                     stop_heartbeat()
-                    cause = cause_of(report) or cause_of({"stop_cause": latest_cause})
-                    reason = report.abort_reason if report is not None else cause.text if cause else None
                     try:
-                        save_state(states.RUN_ERROR, finished_at=datetime.now(timezone.utc).isoformat(),
-                                   error=f"Run could not finish ({type(error).__name__}).",
-                                   error_kind=states.ERROR_KIND_RUN_FAILED,
-                                   **finished_fields(cause, reason))
+                        save_state(**final_run_metadata(
+                            report, state=states.RUN_ERROR, stop=final_stop_fields(None, latest_cause),
+                            error=f"Run could not finish ({type(error).__name__}).",
+                            error_kind=states.ERROR_KIND_RUN_FAILED))
                     except OSError:
                         pass
                     raise
                 sampler = PhaseSampler("export")
-                resources = dict(report.observations.get("resources", {}))
-
-                def export_resources() -> dict:
-                    resources["sampled_peak_rss_bytes"] = {
-                        **resources.get("sampled_peak_rss_bytes", {}), **sampler.peaks}
-                    resources["sampling"] = SAMPLING
-                    if not resources.get("memory_measurement"):
-                        resources["memory_measurement"] = "measured" if sampler.peaks.get("export") is not None else "unavailable"
-                    return resources
-
                 try:
                     with sampler:
                         json_path = write_report(report, directory, max_run_storage=args.max_run_storage,
@@ -1360,7 +1345,6 @@ def _main(argv: list[str] | None = None) -> int:
                     published = True
                 except OSError as error:
                     logger.exception("CLI report export failed")
-                    export_resources()
                     if getattr(error, "json_complete", False):
                         published = True
                         export_warning = report_write_warning(error)
@@ -1371,36 +1355,33 @@ def _main(argv: list[str] | None = None) -> int:
                     else:
                         stop_heartbeat()
                         message = save_failure_summary(report, directory, error)
+                        resources = with_export_peaks(report.observations.get("resources", {}), sampler.peaks)
                         try:
-                            save_state(states.RUN_ERROR, error=message, error_kind=states.ERROR_KIND_REPORT_UNSAVED, run_id=report.run_id, finished_at=report.finished_at,
-                                       progress={"completed": len(report.requests)}, resources=resources,
-                                       **finished_fields(cause_of(report), report.abort_reason))
+                            save_state(progress={"completed": len(report.requests)}, **final_run_metadata(
+                                report, state=states.RUN_ERROR, error=message,
+                                error_kind=states.ERROR_KIND_REPORT_UNSAVED, export_peaks=sampler.peaks))
                         except OSError:
                             pass
                         if json_output:
                             emit("error", states.EXIT_CODE_USAGE, run_id=report.run_id, message=message, request_counts=report.observations.get("request_counts"), resources=resources,
-                                 **finished_fields(cause_of(report), report.abort_reason))
+                                 **final_stop_fields(report))
                         else:
                             _say(f"giraffe: {message}")
                             if getattr(args, "verbose", False) and not getattr(args, "quiet", False):
                                 _print_memory(resources)
                         return states.EXIT_CODE_USAGE
-            export_resources()
+            resources = with_export_peaks(report.observations.get("resources", {}), sampler.peaks)
             if interrupted["requested"]:
                 cancelled = asyncio.CancelledError()
-            from giraffe.storage import automatic_cleanup, report_identity, update_metadata
-
             policy = _auto_cleanup_policy(args)
             metadata_saved = True
             # In the same write as the final state: listings, storage and cleanup trust this
             # unchanged report.json without parsing it (storage.report_ownership).
-            identity = report_identity(directory / "report.json")
+            identity = published_report_identity(directory, report)
             try:
-                save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
-                           **({"report_identity": identity} if identity is not None else {}),
-                           **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}), resources={
-                    "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
-                    "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
+                save_state(**final_run_metadata(report, state=states.RUN_COMPLETED, error=export_warning,
+                                                error_kind=export_warning_kind, identity=identity,
+                                                export_peaks=sampler.peaks))
             except OSError as error:
                 metadata_saved = False
                 # A separate notice: export_warning/export_warning_kind stay the export result that an
@@ -1464,7 +1445,7 @@ def _main(argv: list[str] | None = None) -> int:
             if json_output:
                 emit("interrupted" if interrupted["requested"] else report.overall, exit_code, warnings=warnings, run_id=report.run_id, request_counts=report.observations.get("request_counts"),
                      performance=report.performance,
-                     **finished_fields(cause_of(report), report.abort_reason), resources=resources, auto_cleanup=cleanup_result,
+                     **final_stop_fields(report), resources=resources, auto_cleanup=cleanup_result,
                      **({"summary": summary} if summary else {}),
                      report_paths={"json": str(json_path.resolve()), "html": str(html_path.resolve()) if html_path else None})
             else:

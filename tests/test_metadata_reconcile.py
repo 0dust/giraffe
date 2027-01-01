@@ -173,7 +173,8 @@ def test_reconcile_writes_derived_metadata_and_never_touches_report(tmp_path):
     on_disk = json.loads((directory / ".web.json").read_text())
     assert result == on_disk
     assert on_disk == {"id": NAME, "state": states.RUN_INTERRUPTED, "run_id": "rid",
-                       "finished_at": "2020-01-01T00:00:01Z"}
+                       "finished_at": "2020-01-01T00:00:01Z",
+                       "report_identity": storage.report_identity(directory / "report.json")}
     assert (directory / "report.json").read_bytes() == before
     # Idempotent: a second pass writes nothing.
     mtime = (directory / ".web.json").stat().st_mtime_ns
