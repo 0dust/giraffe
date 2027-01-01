@@ -9,6 +9,7 @@ from copy import deepcopy
 from giraffe import caps, states
 from giraffe.conditions import condition_labels
 from giraffe.local_tokenizer import SETUP_TIMEOUT_SECONDS
+from giraffe.engines import ENGINES
 from giraffe.fixtures import SUITE_VERSION, builtin_fixtures
 from giraffe.models import (
     CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, DEFAULT_CHECKS, CheckOptions, CleanupCriteria, Limits,
@@ -211,6 +212,14 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
                 if key == "consistency" else {}),
              **({"request_settings": pack_settings(configured)}
                 if key == "correctness" and configured.request_source == "request_pack" else {})} for key, title in CHECK_NAMES.items()
+        ],
+        "engines": [
+            {"id": engine.id, "name": engine.name, "default_port": engine.port,
+             "metrics_profiles": list(engine.metrics_profiles), "reads_metrics": engine.reads_metrics,
+             "discovery": engine.discovery, "server_stop": engine.server_stop,
+             "quick_fill_sets_profile": engine.quick_fill_sets_profile,
+             "init_omitted": engine.init_omitted, "quick_fill_omitted": engine.quick_fill_omitted}
+            for engine in ENGINES
         ],
         "telemetry": {"runtime": {"collection": "Automatic alongside inference, independent of GPU checks.",
             "discovery": "Configured metrics_url, otherwise one same-origin /metrics route; no port scanning or inference credential forwarding.",

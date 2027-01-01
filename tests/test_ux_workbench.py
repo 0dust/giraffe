@@ -244,18 +244,26 @@ assert.equal(type({metrics_url:'http://localhost:80/metrics'}),'vllm-v1');assert
 // Review 4810702906: an explicit, differently spelled scrape URL equal to the inferred one keeps the profile when cleared.
 await load({url:'http://localhost/v1',metrics_url:'http://LOCALHOST:80/metrics',metrics_profile:'vllm-v1'});
 assert.equal(type({metrics_url:''}),'vllm-v1');
-// Quick fill for every runtime without metrics_url: mlx-lm forces its parser, the others resolve normally, repeats are no-ops.
-const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
+// Quick fill for every runtime without metrics_url: mlx-lm and TensorRT-LLM force their profile, the others resolve normally, repeats are no-ops.
+const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1',
+ TGI:'http://localhost:8080/v1',LMDeploy:'http://localhost:23333/v1','TensorRT-LLM':'http://localhost:8000/v1'};
+const forced={'mlx-lm':'mlx-lm','TensorRT-LLM':'tensorrt-llm'};
+assert.deepEqual(Array.from(quickFillEngines(),engine=>engine.name),Object.keys(urls));
 for(const runtime of Object.keys(urls)){
  await load({url:'http://start/v1',metrics_profile:'sglang'});useRuntimeShortcut(runtime);
- assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),runtime==='mlx-lm'?'mlx-lm':'unknown');
+ assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),forced[runtime] || 'unknown');
  const revision=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,revision);
- // A stale mlx-lm on the runtime's own source is cleared once by any other runtime.
- if(runtime!=='mlx-lm'){await load({url:urls[runtime],metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);assert.equal(profile(),'unknown');
+ // Another engine's forced profile on the runtime's own source is replaced once.
+ for(const [other,stale] of Object.entries(forced))if(runtime!==other){await load({url:urls[runtime],metrics_profile:stale});useRuntimeShortcut(runtime);assert.equal(profile(),forced[runtime] || 'unknown');
   const again=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,again);}
  // With an explicit metrics URL Quick fill never touches the profile.
  await load({url:'http://start/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);
  assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),'mlx-lm');
+}
+// Engines that share a default port: the second click never keeps the first engine's forced profile.
+for(const [first,second] of [['TensorRT-LLM','vLLM'],['mlx-lm','TGI']]){
+ await load({url:'http://start/v1',metrics_profile:'unknown'});
+ useRuntimeShortcut(first);assert.equal(profile(),forced[first]);useRuntimeShortcut(second);assert.equal(profile(),'unknown');
 }
 // Review 4810702896: a different URL on the same scrape source clears mlx-lm on the first vLLM click; the second is a no-op.
 await load({url:'http://localhost:8000/proxy/v1',metrics_profile:'mlx-lm'});
@@ -466,3 +474,126 @@ assert.equal(nodes['#connection-auth'].open,true);
 assert.equal(nodes['#new-run-form'].elements.api_key.focused,true);
 assert.equal(oldInput.focused,undefined);
 """)
+
+
+def quick_fill_regression(script):
+    from tests.test_concurrent_load_ui_review import FORM
+    browser_logic(FORM + r'''
+const remount=()=>{mount();for(const name of ['url','model'])form.elements[name].setCustomValidity=()=>{};};remount();
+updateBounds=renderModelDiscovery=syncConfigView=syncSetupStep=toast=()=>{};renderNew=remount;
+configError=error=>{if(error)throw error;};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body)};};
+const base=structuredClone(state.config.targets[0]);
+const load=async target=>{metricsProfiles.clear();state.runs=[];const config=structuredClone(state.config);
+ config.targets=[{...structuredClone(base),name:'local',model:'m',metrics_url:null,...target}];
+ await applyConfig(JSON.stringify(config),{importing:true});form.elements.metrics_url.value=target.metrics_url || '';};
+const profile=()=>readForm(true).config.targets[0].metrics_profile;
+const typeMetrics=url=>{form.elements.metrics_url.value=url;captureFormDraft();};
+''' + script)
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_new_shortcuts_reject_incompatible_history_profiles():
+    quick_fill_regression(r'''
+for(const [engine,url,stale,matching] of [
+ ['TGI','http://localhost:8080/v1','vllm-v1','tgi'],
+ ['LMDeploy','http://localhost:23333/v1','sglang','lmdeploy']]){
+ for(const previous of [stale,matching]){
+  await load({url:'http://start/v1',metrics_profile:'unknown'});
+  state.runs=[{targets:[{url,model:'m',metrics_profile:previous}]}];
+  useRuntimeShortcut(engine);assert.equal(profile(),previous===matching?matching:'unknown');
+ }
+}
+''')
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_shared_port_shortcuts_invalidate_connection_and_preserve_repeat_and_manual_model():
+    quick_fill_regression(r'''
+for(const [first,second] of [['mlx-lm','TGI'],['vLLM','TensorRT-LLM']]){
+ await load({url:'http://start/v1',metrics_profile:'unknown'});useRuntimeShortcut(first);
+ const url=form.elements.url.value;
+ form.elements.model.value='found-model';state.autoModel='found-model';
+ sessionAPIKey={url,key:'dummy-key'};state.modelDiscovery={status:DISCOVERY.PENDING,key:modelDiscoveryKey()};
+ const sequence=state.modelDiscoverySequence;
+ useRuntimeShortcut(second);
+ assert.equal(form.elements.url.value,url);assert.equal(apiKeyFor(url),'');
+ assert.equal(form.elements.model.value,'');assert.equal(state.autoModel,null);
+ assert.equal(state.modelDiscovery,null);assert(state.modelDiscoverySequence>sequence);
+ form.elements.model.value='manual-model';sessionAPIKey={url,key:'new-key'};
+ const revision=state.configRevision;useRuntimeShortcut(second);
+ assert.equal(form.elements.model.value,'manual-model');assert.equal(apiKeyFor(url),'new-key');
+ assert.equal(state.configRevision,revision);
+ useRuntimeShortcut(first);assert.equal(form.elements.model.value,'manual-model');assert.equal(apiKeyFor(url),'');
+}
+// A whole-target import must not retain the prior shortcut identity.
+await load({url:'http://localhost:8000/v1',metrics_profile:'vllm-v1'});
+form.elements.model.value='found-model';state.autoModel='found-model';
+sessionAPIKey={url:form.elements.url.value,key:'imported-key'};
+useRuntimeShortcut('TensorRT-LLM');assert.equal(form.elements.model.value,'');assert.equal(apiKeyFor(form.elements.url.value),'');
+''')
+
+
+@pytest.mark.parametrize('exporter', ['http://localhost:9400/metrics', 'http://localhost:8000/metrics'])
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_clearing_exporter_restores_the_selected_engine_profile(exporter):
+    quick_fill_regression('const exporter=' + json.dumps(exporter) + r''';
+await load({url:'http://start/v1',metrics_profile:'unknown'});
+useRuntimeShortcut('TensorRT-LLM');typeMetrics(exporter);
+const explicitProfile=profile();useRuntimeShortcut('vLLM');assert.equal(profile(),explicitProfile);
+// An unrelated JSON edit must preserve the choice while the exporter is active.
+const edited=structuredClone(state.config);edited.max_requests=77;
+await applyConfig(JSON.stringify(edited));form.elements.metrics_url.value=exporter;
+typeMetrics('');assert.equal(profile(),'unknown');
+// The pending choice must not overwrite an explicit exporter's remembered parser.
+await load({url:'http://localhost:8000/v1',metrics_url:exporter,metrics_profile:'sglang'});
+useRuntimeShortcut('TensorRT-LLM');assert.equal(profile(),'sglang');
+assert.equal(metricsProfiles.get(metricsSource({metrics_url:exporter})),'sglang');
+typeMetrics('');assert.equal(profile(),'tensorrt-llm');
+typeMetrics(exporter);assert.equal(profile(),'sglang');
+typeMetrics('');assert.equal(profile(),'tensorrt-llm');
+// The displaced exporter survives eviction from the general session cache.
+metricsProfiles.clear();state.runs=[{targets:[{...state.config.targets[0],metrics_url:exporter,metrics_profile:'sglang'}]}];
+typeMetrics(exporter);assert.equal(profile(),'sglang');
+// With no remembered exporter, adding the same scrape address preserves the current parser.
+await load({url:'http://localhost:8000/v1',metrics_profile:'unknown'});
+useRuntimeShortcut('TensorRT-LLM');
+typeMetrics('http://LOCALHOST:8000/metrics');assert.equal(profile(),'tensorrt-llm');
+''')
+
+
+@pytest.mark.parametrize('repeat_shortcut', [False, True])
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_explicit_same_source_preserves_recent_profile_over_stale_memory(repeat_shortcut):
+    quick_fill_regression('const repeatShortcut=' + json.dumps(repeat_shortcut) + r'''
+const url='http://localhost:8000/v1',exporter='http://LOCALHOST:8000/metrics';
+await load({url,metrics_profile:'tensorrt-llm'});
+state.runs=[{targets:[{url,model:'m',metrics_profile:'vllm-v1'}]}];
+useRecentEndpoint(url,'m');assert.equal(profile(),'vllm-v1');
+assert.equal(metricsProfiles.get(metricsSource({url})),'tensorrt-llm');
+if(repeatShortcut)useRuntimeShortcut('vLLM');
+typeMetrics(exporter);assert.equal(profile(),'vllm-v1');
+typeMetrics('');assert.equal(profile(),'vllm-v1');
+// A different exporter still resolves its own remembered profile.
+metricsProfiles.set('http://localhost:9400/metrics','sglang');
+typeMetrics('http://localhost:9400/metrics');assert.equal(profile(),'sglang');
+''')
+
+
+@pytest.mark.realtime(reason="runs the UI in a Node subprocess")
+def test_json_removing_exporter_keeps_its_explicitly_requested_profile():
+    quick_fill_regression(r'''
+const url='http://localhost:8080/v1',exporter='http://localhost:8080/metrics';
+await load({url,metrics_url:exporter,metrics_profile:'tgi'});
+useRuntimeShortcut('mlx-lm');
+const edited=structuredClone(state.config);edited.targets[0].metrics_url=null;
+await applyConfig(JSON.stringify(edited));captureFormDraft();
+assert.equal(profile(),'tgi');
+typeMetrics(exporter);assert.equal(profile(),'tgi');
+// The authoritative imported engine still invalidates a later same-port switch.
+form.elements.model.value='found-model';state.autoModel='found-model';
+sessionAPIKey={url,key:'dummy-key'};
+// Return to implicit metrics, where the JSON target declares TGI.
+typeMetrics('');useRuntimeShortcut('mlx-lm');
+assert.equal(form.elements.model.value,'');assert.equal(apiKeyFor(url),'');
+''')

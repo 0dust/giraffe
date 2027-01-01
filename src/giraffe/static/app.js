@@ -2756,7 +2756,7 @@ function renderReviewScope(payload) {
   if(usesPack&&!cases.length)problems.push({msg:'Add a question or choose built-in examples.',fields:['request_pack']});
   if(usesPack&&questionSourceOwner(config)!=='knee'&&cases.some(item=>item.scorer==='judge')&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
   const restart=payload.mode==='cold-start'?targets.find(target=>target.name===payload.restart_target):null;
-  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}${target.deployment?.expected_placement?`<div><dt>Placement</dt><dd>${escape(expectedPlacements[target.deployment.expected_placement])} expected · ${escape(modelServers[target.deployment.discovery]||target.deployment.discovery)}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${config.checks.includes('knee')?`<p class="hint">Knee discovery chooses concurrency automatically. ${escape(kneeSummary(config))}.</p>`:''}${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
+  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}${target.deployment?.expected_placement?`<div><dt>Placement</dt><dd>${escape(expectedPlacements[target.deployment.expected_placement])} expected · ${escape(modelServers()[target.deployment.discovery]||target.deployment.discovery)}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${config.checks.includes('knee')?`<p class="hint">Knee discovery chooses concurrency automatically. ${escape(kneeSummary(config))}.</p>`:''}${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
 }
 function browseCheckIntent(category) {
   if(!checkGroups.some(group=>group.id===category))return;
@@ -2775,6 +2775,8 @@ function renderRecentEndpoints() {
 // Telemetry parsing follows the metrics source; a form edit that moves it never keeps another server's profile.
 // Remembers the form target's authoritative profile (whole-config loads, Quick fill) per scrape URL; typing records nothing.
 const metricsProfiles=new Map();
+// One pending choice for the active server; an explicit exporter retains its own profile.
+let quickFill=null;
 // The URL the runner scrapes (telemetry._scrape_runtime), as its HTTP client normalizes it: metrics_url, else the server origin's /metrics.
 // An explicit metrics_url is compared as HTTPX requests it (httpx._urlparse): origin normalized, literal ./.. segments
 // dropped (never %2E), characters outside its path/query safe sets UTF-8 percent-encoded, existing %XX kept, fragment dropped.
@@ -2803,7 +2805,20 @@ function knownMetricsProfile(target) {
   }
   return 'unknown';
 }
-function resolvedMetricsProfile(previous,next) {return metricsSource(previous)===metricsSource(next)?previous.metrics_profile || 'unknown':knownMetricsProfile(next);}
+function quickFillFor(target) {return quickFill?.source===metricsSource({url:target?.url})?quickFill:null;}
+function declaredEngine(target) {
+  const discovery=target?.deployment?.discovery;
+  return quickFillEngines().find(engine=>engine.discovery===discovery&&discovery
+    ||!target?.metrics_url&&engine.metrics_profiles.includes(target?.metrics_profile))?.id;
+}
+function resolvedMetricsProfile(previous,next) {
+  const selected=!String(next.metrics_url || '').trim()&&quickFillFor(next);
+  const sameSource=metricsSource(previous)===metricsSource(next),current=previous.metrics_profile || 'unknown';
+  // Restore only the exporter this pending choice displaced, not an older implicit profile in session memory.
+  if(String(next.metrics_url || '').trim()&&!String(previous.metrics_url || '').trim())
+    if(quickFillFor(previous)?.exporter?.source===metricsSource(next))return quickFillFor(previous).exporter.profile;
+  return selected?selected.profile:sameSource?current:knownMetricsProfile(next);
+}
 function retargetMetricsProfile(previous,next,profile=null) {
   profile ||= resolvedMetricsProfile(previous,next);
   if(profile!==(next.metrics_profile || 'unknown'))next.metrics_profile=profile;
@@ -2812,7 +2827,7 @@ function useRecentEndpoint(url,model) {
   try {
     assertAppliedConfig();const form=$('#new-run-form');
     form.elements.url.value=url;form.elements.url.setCustomValidity('');form.elements.model.value=model;form.elements.model.setCustomValidity('');
-    state.autoModel=null;invalidateModelDiscovery();
+    quickFill=null;state.autoModel=null;invalidateModelDiscovery();
     // A Recent pick selects a saved target: on the source the form will scrape, its recorded profile wins (history, not memory).
     const trimmed=value=>String(value || '').trim(),saved=(state.runs || []).flatMap(run=>run.targets || []).find(past=>trimmed(past.url)===trimmed(url)&&trimmed(past.model)===trimmed(model));
     const forced=saved&&metricsSource(saved)===metricsSource({url,metrics_url:form.elements.metrics_url?.value})?saved.metrics_profile || 'unknown':null;
@@ -2820,20 +2835,24 @@ function useRecentEndpoint(url,model) {
     $('[data-action="test-connection"]')?.focus();
   }catch(error){configError(error);}
 }
+const quickFillEngines=()=>state.bootstrap.engines.filter(engine=>!engine.quick_fill_omitted);
 function useRuntimeShortcut(runtime) {
-  const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
-  if(!urls[runtime])return;
+  const engine=quickFillEngines().find(item=>item.name===runtime);if(!engine)return;
+  const url=`http://localhost:${engine.default_port}/v1`;
   try {
     assertAppliedConfig();const form=$('#new-run-form');captureFormDraft();
-    const urlChanged=form.elements.url.value.trim()!==urls[runtime];
-    // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile;
-    // other runtimes never keep mlx-lm on the source they resolve to.
-    const current=state.config?.targets?.[0] || {},resolved=resolvedMetricsProfile(current,{...current,url:urls[runtime],metrics_url:null});
-    const metricsProfile=form.elements.metrics_url?.value.trim()?null:runtime==='mlx-lm'?'mlx-lm':resolved==='mlx-lm'?'unknown':null;
-    if(!urlChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
-    if(urlChanged){
-      form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
-      clearAPIKey();
+    const current=state.config?.targets?.[0] || {},previousEngine=quickFillFor(current)?.engine || declaredEngine(current);
+    const urlChanged=form.elements.url.value.trim()!==url;
+    const serverChanged=urlChanged||Boolean(previousEngine&&previousEngine!==engine.id);
+    const resolved=resolvedMetricsProfile(current,{...current,url,metrics_url:null});
+    const profile=engine.quick_fill_sets_profile?engine.metrics_profiles[0]
+      :engine.metrics_profiles.includes(resolved)?resolved:'unknown';
+    quickFill={source:metricsSource({url}),engine:engine.id,profile,exporter:quickFillFor({url})?.exporter};
+    const metricsProfile=form.elements.metrics_url?.value.trim()?null:profile;
+    if(!serverChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
+    if(serverChanged){
+      form.elements.url.value=url;form.elements.url.setCustomValidity('');
+      clearAPIKey();updateAPIKeySummary();
       if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
       state.autoModel=null;invalidateModelDiscovery();
     }
@@ -2888,7 +2907,7 @@ async function resolveTokenizerSelection(key,sequence,route) {
   }finally{clearTimeout(timeout);}
 }
 const expectedPlacements={gpu:'Full GPU',partial:'Partial GPU',cpu:'CPU only'};
-const modelServers={none:'Not set',ollama:'Ollama',llamacpp:'llama.cpp',vllm:'vLLM',sglang:'SGLang','tensorrt-llm':'TensorRT-LLM',lmdeploy:'LMDeploy',tgi:'TGI'};
+const modelServers=()=>({none:'Not set',...Object.fromEntries(state.bootstrap.engines.filter(engine=>engine.discovery).map(engine=>[engine.discovery,engine.name]))});
 function choiceOptions(choices,selected) {
   // A saved value this page does not know stays selected instead of being replaced.
   return Object.entries(selected in choices?choices:{...choices,[selected]:selected}).map(([value,label])=>`<option value="${escape(value)}" ${value===selected?'selected':''}>${escape(label)}</option>`).join('');
@@ -3155,7 +3174,7 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   <section class="setup-step-content" id="setup-panel-1" data-setup-panel="1" aria-label="Connect">
   <div class="connection-layout"><section class="setup-section" id="setup-deployment"><h2 class="sr-only">Connection settings</h2><div class="setup-body"><div class="fields">
   <div class="endpoint-connect">${field('url','Server address',target.url,{type:'url',required:true,full:true,placeholder:'http://localhost:11434/v1',hint:''})}<button type="button" class="button primary" data-action="test-connection">Connect</button></div></div><div class="setup-connection-status" id="model-discovery-status" role="status" aria-live="polite"></div>
-  <div class="start-from"><div class="start-row"><span class="start-label">Quick fill</span><div class="runtime-shortcuts">${['Ollama','vLLM','SGLang','LM Studio','llama.cpp','mlx-lm'].map(runtime=>`<button type="button" data-action="runtime-shortcut" data-runtime="${runtime}">${runtime}</button>`).join('')}</div></div>${renderRecentEndpoints()}<div class="start-row"><span class="start-label">Saved setup</span><div><button type="button" class="button small start-file" data-action="import-config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3.5M6.5 7 10 3.5 13.5 7M4 12.5v3A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>Load from file…</button></div></div></div>
+  <div class="start-from"><div class="start-row"><span class="start-label">Quick fill</span><div class="runtime-shortcuts">${quickFillEngines().map(({name:runtime})=>`<button type="button" data-action="runtime-shortcut" data-runtime="${runtime}">${runtime}</button>`).join('')}</div></div>${renderRecentEndpoints()}<div class="start-row"><span class="start-label">Saved setup</span><div><button type="button" class="button small start-file" data-action="import-config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3.5M6.5 7 10 3.5 13.5 7M4 12.5v3A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>Load from file…</button></div></div></div>
   <div class="connection-details" id="connection-options">
   <div class="connection-row model-options" id="model-options"><label class="row-label" for="field-model">Model</label><div class="row-control"><label for="connection-model-choice" hidden>Available models</label><select id="connection-model-choice" hidden></select><div id="manual-model-field">${field('model','Model',target.model || '',{required:true,placeholder:'Found when you connect',hint:''})}</div><p class="hint" id="model-options-label"></p></div></div>
   <div class="setup-advanced"><div class="details-content">
@@ -3170,7 +3189,7 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   <details class="setup-disclosure" ${target.deployment?.expected_placement?'open':''}><summary>Expected model placement (optional)</summary>
   <div class="details-content"><div class="fields">
   ${selectField('expected_placement','Expected placement',choiceOptions({'':'Not checked',...expectedPlacements},target.deployment?.expected_placement || ''))}
-  ${selectField('runtime_discovery','Model server',choiceOptions(modelServers,target.deployment?.discovery || 'none'))}
+  ${selectField('runtime_discovery','Model server',choiceOptions(modelServers(),target.deployment?.discovery || 'none'))}
   </div></div></details>
   </div></div></div>
   ${(c.targets || []).length>1?`<div class="notice multi-target-notice"><strong>${c.targets.length} endpoints configured.</strong> This connection test checks the first endpoint. The run checks all configured endpoints.</div>`:''}
@@ -4013,7 +4032,7 @@ async function rerun({step=1,baseline,focusPath=null}={}){
     return;
   }
   source=normalizeRateThreshold(source);state.browserLimits=[];
-  state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
+  quickFill=null;state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
   state.returnToReview=false;
   if(step===2){state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
@@ -4026,7 +4045,14 @@ function captureFormDraft({metricsProfile=null,remember=true}={}) {
   state.prefillBaseline=form.elements.baseline_id.value;
   state.formMode=form.elements.mode.value;state.formRestartTarget=form.elements.restart_target.value;
   const gatewayAccessDraft={};
-  try{state.config=readForm(true,{gatewayAccessDraft,metricsProfile}).config;state.gatewayAccessDraft=gatewayAccessDraft;if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));}catch{}
+  try{
+    const previous=state.config.targets?.[0],next=readForm(true,{gatewayAccessDraft,metricsProfile}).config;
+    const target=next.targets?.[0],choice=quickFillFor(target);
+    if(choice&&String(previous?.metrics_url || '').trim()&&!String(target?.metrics_url || '').trim())
+      choice.exporter={source:metricsSource(previous),profile:previous.metrics_profile || 'unknown'};
+    state.config=next;if(!choice)quickFill=null;state.gatewayAccessDraft=gatewayAccessDraft;
+    if(metricsProfile&&remember)rememberMetricsProfiles(state.config.targets.slice(0,1));
+  }catch{}
 }
 async function restoreDraft() {
   try{
@@ -4091,6 +4117,10 @@ async function applyConfig(text=state.jsonDraft,{importing=false,intent}={}) {
     if(!intent.current())return;
     captureFormDraft();
     state.loadPanels={};
+    const before=state.config.targets?.[0],after=result.config.targets?.[0];
+    const connection=target=>{const copy={...target};delete copy.metrics_url;delete copy.metrics_profile;return copy;};
+    if(importing||!sameConfig(connection(before),connection(after))
+      ||!after?.metrics_url&&(before?.metrics_url||before?.metrics_profile!==after?.metrics_profile))quickFill=null;
     state.browserLimits=[];state.config=result.config;rememberMetricsProfiles(result.config.targets);state.gatewayAccessDraft={};state.autoModel=null;invalidateModelDiscovery();state.datasetSelection=[];
     // An explicit restart target in imported/edited JSON remains visible and intentional.
     state.formMode=result.config.restart_target?'cold-start':'normal';state.formRestartTarget=result.config.restart_target;

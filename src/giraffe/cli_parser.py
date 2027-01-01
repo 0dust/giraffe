@@ -21,7 +21,8 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RequestPack, RunConfig, RunReport
+from giraffe.engines import INIT_ENGINES
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RequestPack, RunConfig, RunReport, Target
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -217,8 +218,7 @@ def parser() -> argparse.ArgumentParser:
     storage_flags(web)
     auto_cleanup_flags(web)
     init = commands.add_parser("init", help="Write a starter configuration")
-    from giraffe.init_config import ENGINES
-    init.add_argument("--engine", choices=list(ENGINES), default="ollama")
+    init.add_argument("--engine", choices=list(INIT_ENGINES), default="ollama")
     init.add_argument("--url", help="Endpoint to discover the served model from")
     init.add_argument("--model", help="Served model ID to write; with --url, checked against the served model list")
     init.add_argument("--output", type=Path, default=Path("giraffe.yaml"))
@@ -316,7 +316,8 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
                          help="Model server whose read-only information Giraffe records (first target; default: none)")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
-        run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
+        run.add_argument("--metrics-profile", choices=get_args(Target.model_fields["metrics_profile"].annotation),
+                         help="Metrics format used by the statistics endpoint")
         for flag in REMOVED_FLAGS:
             run.add_argument(flag, action=RemovedFlag, nargs="?" if flag == "--concurrency" else 0,
                              dest="_removed_flag", default=argparse.SUPPRESS, help=argparse.SUPPRESS)

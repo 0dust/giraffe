@@ -13,6 +13,7 @@ import math
 from typing import Any
 
 from . import states
+from .engines import ENGINES
 
 # Request-level diagnostics: ``RequestRecord.error_code``.
 # Codes the readers use.
@@ -347,7 +348,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                                     "target_address_not_in_log", "single_slot_not_declared", "probes_unverified",
                                     "probes_incomplete", "termination_unconfirmed", "capacity_release_only",
                                     "verification_interrupted"}),
-        "runtime": frozenset({"sglang", "vllm", "ollama", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"})}),
+        "runtime": frozenset(engine.id for engine in ENGINES if engine.server_stop)}),
     "server_stop_failed": ReasonSpec(frozenset({FAIL})),
     # recovery.
     "sustained_not_fully_observed": ReasonSpec(frozenset({INCONCLUSIVE}), required={

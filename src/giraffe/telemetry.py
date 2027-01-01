@@ -130,7 +130,9 @@ TGI = {
     "tgi_request_queue_duration_bucket": ("server_queue_bucket", "counter", "requests"),
     "tgi_request_inference_duration_bucket": ("server_inference_bucket", "counter", "requests"),
 }
-ENGINE_METRICS = {"llamacpp": LLAMACPP, "lmdeploy": LMDEPLOY, "tgi": TGI}
+# Prometheus names each metrics profile reads. MTPLX publishes a JSON envelope instead.
+PROFILE_METRICS = {"vllm-v1": V1, "vllm-legacy": LEGACY, "sglang": SGLANG,
+                   "llamacpp": LLAMACPP, "lmdeploy": LMDEPLOY, "tgi": TGI}
 # MTPLX v2.12.3 server/openai.py _metrics_envelope: completed-request values,
 # not cumulative counters, scheduler state, GPU memory or KV-cache occupancy.
 MTPLX = {
@@ -197,7 +199,7 @@ SERVING_FAMILIES = {"cache_occupancy", "running", "waiting", "preemptions"}
 GPU_FAMILIES = {entry[0] for entry in GPU.values()}
 # Clock events are optional: no dcgm-exporter default CSV enables DCGM_EXP_CLOCK_EVENTS_COUNT.
 GPU_REQUIRED_FAMILIES = GPU_FAMILIES - {"throttling"}
-METRIC_FAMILIES = {entry[0] for mapping in (V1, LEGACY, SGLANG, *ENGINE_METRICS.values(), GPU, HOST)
+METRIC_FAMILIES = {entry[0] for mapping in (*PROFILE_METRICS.values(), GPU, HOST)
                    for entry in mapping.values()} | {entry[0] for entry in MTPLX.values()}
 # Adverse DCGM_EXP_CLOCK_EVENTS_COUNT clock_event values; idle, clock-setting, power-cap,
 # sync-boost and display-clock events alone are not failures.
@@ -789,23 +791,14 @@ def parse(body, target, config, *, host=False):
     detected = None
     if not host and target.metrics_profile == "unknown":
         names = {match[1] for line in body.splitlines() if (match := LINE.fullmatch(line))}
-        vllm = "vllm-legacy" if names.intersection(set(LEGACY) - set(V1)) else "vllm-v1"
-        candidates = [name for name, mapping in {vllm: LEGACY if vllm == "vllm-legacy" else V1, "sglang": SGLANG, **ENGINE_METRICS}.items()
-                      if names.intersection(mapping)]
+        other_vllm = "vllm-v1" if names.intersection(set(LEGACY) - set(V1)) else "vllm-legacy"
+        candidates = [name for name, mapping in PROFILE_METRICS.items()
+                      if name != other_vllm and names.intersection(mapping)]
         if len(candidates) == 1:
             detected = candidates[0]
         if detected:
             target = target.model_copy(update={"metrics_profile": detected})
-    profile = (
-        V1
-        if target.metrics_profile == "vllm-v1"
-        else LEGACY
-        if target.metrics_profile == "vllm-legacy"
-        else SGLANG
-        if target.metrics_profile == "sglang"
-        else ENGINE_METRICS.get(target.metrics_profile, {})
-    )
-    mapping = HOST if host else profile | GPU
+    mapping = HOST if host else PROFILE_METRICS.get(target.metrics_profile, {}) | GPU
     samples, recognized, truncated_families, invalid_families = [], 0, set(), set()
     # DCGM_EXP_CLOCK_EVENTS_COUNT rows are rolling counts over window_size_in_ms, never
     # point-in-time measurements: they are kept out of samples.
@@ -1793,8 +1786,7 @@ def derive_server_metrics(data, *, host_configured=False):
     metrics.update(_derive_host(host_snapshots, configured))
     profiles = {snap.get("profile", snap.get("mapping")) for snap in snapshots
                 if snap.get("profile", snap.get("mapping"))}
-    mappings = {"vllm-v1": V1, "vllm-legacy": LEGACY, "sglang": SGLANG, **ENGINE_METRICS}
-    support = {family for profile in profiles for family, _, _ in mappings.get(profile, {}).values()}
+    support = {family for profile in profiles for family, _, _ in PROFILE_METRICS.get(profile, {}).values()}
     for key, row in metrics.items():
         row["details"].setdefault("freshness", "Exporter timestamps when supplied; scrape-only samples have unknown source freshness.")
         row["details"].setdefault("partial_coverage", bool(row["details"].get("excluded_intervals")))

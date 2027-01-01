@@ -7,18 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from giraffe.engines import INIT_ENGINES
 from giraffe.models import DEFAULT_CHECKS, RunConfig
-
-ENGINES = {
-    "ollama": (11434, "ollama"),
-    "vllm": (8000, "vllm-v1"),
-    "sglang": (30000, "sglang"),
-    "llamacpp": (9931, "llamacpp"),
-    "tgi": (8080, "tgi"),
-    "lmdeploy": (23333, "lmdeploy"),
-    "tensorrt-llm": (8000, "tensorrt-llm"),
-    "mlx-lm": (8080, "mlx-lm"),
-}
 
 
 def write_config(output: Path, *, engine: str, url: str | None = None, model: str | None = None,
@@ -27,9 +17,9 @@ def write_config(output: Path, *, engine: str, url: str | None = None, model: st
         raise ValueError(f"Configuration already exists: {output}; use --force to overwrite it")
     if model is not None and not model.strip():
         raise ValueError("--model must not be empty")
-    port, profile = ENGINES[engine]
-    target = {"name": engine, "url": url or f"http://127.0.0.1:{port}/v1",
-              "model": model or "replace-with-served-model-id", "metrics_profile": profile}
+    facts = INIT_ENGINES[engine]
+    target = {"name": engine, "url": url or f"http://127.0.0.1:{facts.port}/v1",
+              "model": model or "replace-with-served-model-id", "metrics_profile": facts.metrics_profiles[0]}
     values = {"config_version": 2, "targets": [target], "checks": list(DEFAULT_CHECKS),
               "max_requests": None, "default_concurrency": 4}
     # Validate before discovery so invalid URLs cannot create an unusable file.
