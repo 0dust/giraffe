@@ -228,6 +228,48 @@ def test_unidentified_tier_and_engines_stay_separate():
     assert values(tiers(snapshot(first, 0), snapshot(reset, 1))) == [None] * 5
 
 
+@pytest.mark.parametrize("started", [None, 1000], ids=["no-created-lines", "unchanged-created-lines"])
+def test_cached_sources_reject_a_restart_and_resume_on_the_next_interval(started):
+    def scrape(process_start, disk, elapsed):
+        text = cached([0, 0, disk, 0, 0], started) + f"process_start_time_seconds {process_start}\n"
+        return snapshot(text, elapsed)
+
+    before, after, later = scrape(10, 64, 0), scrape(20, 1056, 1), scrape(20, 1088, 2)
+    assert values(tiers(before, after)) == [None] * 5
+    rows = tiers(before, after, later)
+    assert values(rows) == [0, 0, 32, 0, 0]
+    assert rows[2]["details"]["excluded_intervals"] == 1
+    raw = telemetry.summarize({"snapshots": [before, after, later]}, .95)["series"]
+    assert [s["delta"] for s in raw if s["name"] == CACHED and s["labels"]["source"] == "disk"] == [32]
+
+
+@pytest.mark.parametrize("marker", [
+    "process_start_time_seconds 20 1000\n",  # stale relay
+    "process_start_time_seconds 20\nprocess_start_time_seconds 20\n",
+    "process_start_time_seconds NaN\n",
+    "process_start_time_seconds -1\n",
+    f'{CREATED}{{engine="0",model_name="model",source="host"}} 20\n',  # only one tier
+    f'{CREATED}{{engine="1",model_name="model",source="device"}} 20\n',  # wrong engine
+])
+def test_ambiguous_start_markers_do_not_prove_a_restore(marker):
+    first = snapshot(marker + cached([0] * 5, None) + body([0, 0, 0]), 0)
+    last = snapshot(marker + cached([0, 992, 0, 0, 0], None) + body([11, 0, 992]), 1)
+    assert values(tiers(first, last)) == [None] * 5
+    assert values(breakdown(first, last)) == [11, 0, 992]
+
+
+@pytest.mark.parametrize("first, last, expected", [
+    ("", "process_start_time_seconds 10\n", None),
+    ("process_start_time_seconds 10\n", "", None),
+    ("process_start_time_seconds 10\n", "process_start_time_seconds 10\n", 992),
+])
+def test_process_start_must_be_stable_when_reported(first, last, expected):
+    before = snapshot(first + cached([0] * 5, None), 0, "unknown")
+    after = snapshot(cached([0, 0, 992, 0, 0], None) + last, 1, "unknown")
+    assert tiers(before, after)[2]["value"] == expected
+    assert all(s["name"] == CACHED for s in before["samples"] + after["samples"])
+
+
 def test_cached_sources_spend_the_series_budget_last():
     target, config = settings()
     config.metrics_max_series = 4

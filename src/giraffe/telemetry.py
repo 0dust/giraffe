@@ -159,7 +159,8 @@ VLLM_PREFILL_SERIES = ("vllm:request_prefill_kv_computed_tokens_sum", "vllm:requ
                        "vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count",
                        PROMPT_SOURCE_COUNTER)
 # When the serving process and its counters started. Some vLLM setups publish only some of these, or none.
-VLLM_START_SERIES = ("process_start_time_seconds", "vllm:request_prefill_kv_computed_tokens_created",
+PROCESS_START = "process_start_time_seconds"
+VLLM_START_SERIES = (PROCESS_START, "vllm:request_prefill_kv_computed_tokens_created",
                      "vllm:request_prefill_time_seconds_created", "vllm:prompt_tokens_by_source_created")
 CLOCK_EVENTS_METRIC = "DCGM_EXP_CLOCK_EVENTS_COUNT"
 GPU = {
@@ -741,24 +742,41 @@ def _parse_mtplx(payload, target, config):
     }
 
 
-def _cached_source_created(lines, max_age_seconds):
-    """When each cached-source series was created, by labels, and whether every such line is usable.
-
-    A stale or duplicate line may describe an earlier server process."""
-    created = {}
+def _cached_source_starts(lines, samples, max_age_seconds):
+    """Validate optional restart evidence without spending the counter series budget."""
+    counters = {tuple(sorted(s["labels"].items())): s for s in samples
+                if s["family"] == CACHED_PROMPT_SOURCE_FAMILY}
+    if not counters:
+        return None, True
+    process_start, created = None, {}
     for line in lines:
-        name = re.match(r"\s*([^\s{]+)", line)
-        if not name or name[1] != CACHED_PROMPT_SOURCE_CREATED:
+        if not line.lstrip().startswith((PROCESS_START, CACHED_PROMPT_SOURCE_CREATED)):
+            continue
+        name = re.match(r"\s*([^\s{]+)", line)[1]
+        if name not in (PROCESS_START, CACHED_PROMPT_SOURCE_CREATED):
             continue
         match = LINE.fullmatch(line)
         labels = strict_labels(match[2]) if match else None
-        if labels is None or not math.isfinite(value := float(match[3])):
-            return {}, False
-        key, age = tuple(sorted(labels.items())), time.time() - float(match[4]) / 1000 if match[4] else 0
-        if key in created or age > max_age_seconds or age < -5:
-            return {}, False
+        if labels is None or not 0 < (value := float(match[3])) < 2**53:
+            return None, False
+        if match[4] and not -5 <= time.time() - float(match[4]) / 1000 <= max_age_seconds:
+            return None, False
+        if name == PROCESS_START:
+            if process_start is not None:
+                return None, False
+            process_start = value
+            continue
+        key = tuple(sorted(labels.items()))
+        if key not in counters or key in created:
+            return None, False
         created[key] = value
-    return created, True
+    # Some exporters omit all creation times. A partial set cannot establish
+    # that the other tiers belong to the same process across both scrapes.
+    if created and created.keys() != counters.keys():
+        return None, False
+    for key, value in created.items():
+        counters[key]["created"] = value
+    return process_start, True
 
 
 def parse(body, target, config, *, host=False):
@@ -799,11 +817,6 @@ def parse(body, target, config, *, host=False):
     optional_names = OPTIONAL_SPEC_DECODE.keys() | SOURCE_COUNTERS.keys()
     passes = [mapping.keys() - optional_names, mapping.keys() & OPTIONAL_SPEC_DECODE.keys()]
     passes += [{name} for name in SOURCE_COUNTERS if name in mapping and name in body]
-    created = {}
-    if CACHED_PROMPT_SOURCE_COUNTER in mapping:
-        created, valid = _cached_source_created(lines, config.metrics_max_age_seconds)
-        if not valid:
-            invalid_families.add(CACHED_PROMPT_SOURCE_FAMILY)
     for index, names in enumerate(passes):
         if not names:
             continue
@@ -861,8 +874,6 @@ def parse(body, target, config, *, host=False):
             age = time.time() - timestamp / 1000 if timestamp is not None else None
             max_age = config.gpu_metrics_max_age_seconds() if family in GPU_FAMILIES else config.metrics_max_age_seconds
             stale = age is not None and (age > max_age or age < -5)
-            series_created = (created.get(tuple(sorted(labels.items())))
-                              if name == CACHED_PROMPT_SOURCE_COUNTER else None)
             bucket.append(
                 {
                     "name": name,
@@ -875,7 +886,6 @@ def parse(body, target, config, *, host=False):
                     # Dropped, shortened or redacted labels cannot show that two counters belong to the same engine.
                     **({"inexact_labels": True} if (name in SPEC_DECODE or family == "generated_tokens")
                        and strict_labels(raw_labels) != safe_labels else {}),
-                    **({"created": series_created} if series_created is not None else {}),
                     "sample_timestamp_ms": timestamp,
                     "age_seconds": age,
                     "stale": stale,
@@ -886,6 +896,11 @@ def parse(body, target, config, *, host=False):
                 }
             )
     families = {s["family"] for s in samples if not s["stale"]}
+    process_start = None
+    if CACHED_PROMPT_SOURCE_FAMILY in families:
+        process_start, valid = _cached_source_starts(lines, samples, config.metrics_max_age_seconds)
+        if not valid:
+            invalid_families.add(CACHED_PROMPT_SOURCE_FAMILY)
     state = (
         states.TELEMETRY_STALE_SAMPLES
         if samples and all(s["stale"] for s in samples)
@@ -910,6 +925,7 @@ def parse(body, target, config, *, host=False):
         "series_limit_reached": bool(truncated_families),
         "truncated_families": sorted(truncated_families),
         "invalid_families": sorted(invalid_families),
+        **({"cached_source_process_start": process_start} if process_start is not None else {}),
         **({"gpu_clock_counts": clock_counts} if clock_counts else {}),
         "mapping": "node_exporter" if host else target.metrics_profile,
         "profile": "node_exporter" if host else target.metrics_profile,
@@ -1408,8 +1424,8 @@ def _derive_prompt_sources(snapshots, counter):
         if not intervals:
             continue
         # After a restart a counter can pass its old value before the next scrape.
-        # Only cached-source samples carry creation times.
-        if _series_created(left, family) != _series_created(right, family):
+        if cached and (left.get("cached_source_process_start") != right.get("cached_source_process_start")
+                       or _series_created(left, family) != _series_created(right, family)):
             continue
         # Remove only the source dimension. Every engine/model/replica must
         # report all sources. A missing external counter is not a measured zero.

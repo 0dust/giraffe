@@ -1719,11 +1719,19 @@ does not assign a source to individual requests. vLLM counts these tokens when
 it admits a request and the prompt sources above when it returns the first
 output, so the two tables can differ while requests are in flight.
 
-A server restart also excludes the interval. Giraffe detects one when a counter
-falls, or when the creation times in `vllm:prompt_tokens_cached_by_source_created`
-change or appear in only one scrape. Stale or duplicate creation times also
-exclude the interval. If vLLM does not expose creation times, a restart goes
-unnoticed when every counter has already reached its earlier value.
+Giraffe skips a cache-tier interval if a counter falls. It also checks
+`process_start_time_seconds` and `vllm:prompt_tokens_cached_by_source_created`
+when available. A changed start time can reveal a restart even after the new
+counters have overtaken the old ones. Missing markers on just one side,
+incomplete sets of creation times, and stale or duplicate markers exclude the
+interval. If both scrapes omit all start times, only falling counters can
+reveal a restart. The next pair of consistent scrapes can be used again.
+
+For example, two 1,003-token requests on vLLM-Metal can each restore 992
+tokens. To compare RAM and disk, capture a separate pair of scrapes around
+each request on an otherwise idle server. After restarting the server to
+clear the RAM pool, take a new baseline before the disk request. Look for the
+992-token increase in `host` or `disk`. A missing source is not a measured zero.
 
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens
