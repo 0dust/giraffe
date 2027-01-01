@@ -8,7 +8,8 @@ import tracemalloc
 
 import pytest
 
-from giraffe import storage, web
+from giraffe import journal, storage, web
+from tests import journal_lines
 
 BIG = 16 * 1024 * 1024
 
@@ -26,7 +27,7 @@ def test_journal_intact_holds_only_a_bounded_prefix(tmp_path):
     (tmp_path / "evidence.jsonl").write_bytes(b"x" * BIG)  # corrupt, newline-less
     intact, peak = peak_bytes(lambda: storage.journal_intact(tmp_path))
     assert not intact
-    assert peak < 4 * storage.MAX_JOURNAL_PROBE_BYTES
+    assert peak < 4 * journal.MAX_HEADER_PROBE_BYTES
 
 
 @pytest.mark.parametrize("terminated", [True, False])
@@ -35,7 +36,17 @@ def test_journal_intact_accepts_an_oversized_complete_header_only(tmp_path, term
     (tmp_path / "evidence.jsonl").write_text(header + ("\n" if terminated else ""))
     intact, peak = peak_bytes(lambda: storage.journal_intact(tmp_path))
     assert intact is terminated
-    assert peak < 4 * storage.MAX_JOURNAL_PROBE_BYTES
+    assert peak < 4 * journal.MAX_HEADER_PROBE_BYTES
+
+
+def test_stop_lookup_holds_only_a_bounded_part_of_a_corrupt_line(tmp_path):
+    corrupt = '{"type":"stop_cause","stop_cause":"' + "x" * BIG + '\n'
+    path = tmp_path / "evidence.jsonl"
+    path.write_text(journal_lines.header() + journal_lines.stop_cause() + corrupt)
+    with open(path, "rb") as stream:
+        (line, end), peak = peak_bytes(lambda: journal.last_stop_cause(stream, 0, path.stat().st_size))
+    assert line.stop_cause["kind"] == "user" and end == path.stat().st_size
+    assert peak < 4 * journal.MAX_STOP_CAUSE_LOOKUP_BYTES
 
 
 def oversized(path):

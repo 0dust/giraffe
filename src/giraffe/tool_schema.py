@@ -8,6 +8,7 @@ work and the error trees collected by combinators. JSON Schema supplies semantic
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 from typing import Any
 from urllib.parse import unquote
@@ -124,7 +125,18 @@ def bounded_tool_schema(schema: dict[str, Any], *, instance: Any = None):
         raise ToolSchemaBudgetExceeded("tool schema and arguments exceed the combined evaluation work limit")
     from giraffe.models import validated_json_schema
 
-    return validated_json_schema(schema)
+    encoded = json.dumps(schema)
+    # YAML keys need not be text, and JSON would merge 200 with "200".
+    return _json_validator(encoded) if json.loads(encoded) == schema else validated_json_schema(schema)
+
+
+@lru_cache(maxsize=256)
+def _json_validator(schema: str):
+    # Every request that offers the same tools records the same definitions, and
+    # reading a run back checks them again for each request.
+    from giraffe.models import validated_json_schema
+
+    return validated_json_schema(json.loads(schema))
 
 
 def tool_call_fingerprint(name: str, arguments: dict) -> str:

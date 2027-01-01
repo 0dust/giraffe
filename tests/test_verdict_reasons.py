@@ -2553,6 +2553,8 @@ STOP_CAUSE_READS = {
     ("request_engine.py", "stop_reason", "stopping_fields(run.stop_cause)"): "run_stopping emits the run's stop",
     ("check_finalization.py", "apply_interruptions", "run.stop_cause.kind == states.STOP_KIND_MEMORY"):
         "a memory-interrupted check avoids duplicating the memory reason when the run stop already labels it",
+    ("evidence.py", "recover_evidence", "line.stop_cause"): "the recovered report's run-level stop_cause field",
+    ("live_journal.py", "_announced", "line.stop_cause"): "live views show the journaled run's stop",
 }
 
 

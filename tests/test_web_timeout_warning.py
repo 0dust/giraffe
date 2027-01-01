@@ -10,7 +10,9 @@ import pytest
 from giraffe.evidence import EvidenceWriter
 from giraffe.storage import write_metadata
 from giraffe.web import _now, _track_live_progress
+from tests import journal_lines
 from tests.test_web import browser, config, detail_when, finished, report, start
+from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -93,14 +95,13 @@ async def test_cli_journal_retries_partial_append_and_bounds_groups(tmp_path):
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config()})
     journal = directory / "evidence.jsonl"
     def line(payload):
-        return json.dumps({"type": "progress", "progress": {
-            "event": "timeout_warning", "timeout_warning": payload}})
-    journal.write_text("\n".join(line(warning(index)) for index in range(20)) + "\n")
+        return journal_lines.line("progress", progress={"event": "timeout_warning", "timeout_warning": payload})
+    journal.write_text(journal_lines.header() + "".join(line(warning(index)) for index in range(20)))
     async with browser(tmp_path) as client:
         detail = (await client.get('/api/runs/cli')).json()
         assert detail["timeout_warnings"] == [warning(index) for index in range(4, 20)]
         with journal.open("a") as stream:
-            stream.write(line(warning(4, 6)))
+            stream.write(line(warning(4, 6)).removesuffix("\n"))
         assert (await client.get('/api/runs/cli')).json()["timeout_warnings"] == detail["timeout_warnings"]
         with journal.open("a") as stream:
             stream.write("\n")
@@ -175,11 +176,11 @@ async def test_cli_journal_event_cursor_sends_only_new_rows_and_resets(tmp_path,
     def append(start, count):
         with journal.open("a") as stream:
             for index in range(start, start + count):
-                stream.write(json.dumps({"type": "record", "request_slot": index, "budget_request_slot": index, "budget_exempt": False, "record": {
-                    "id": str(index), "target": "local", "scenario": "warm",
-                    "condition_id": "serving.warm", "status": "timeout" if index < 3 else "completed",
-                    "valid": index >= 3, "elapsed_ms": 2000, "first_output_ms": 10}}) + "\n")
+                stream.write(journal_lines.record(index, target="local",
+                    condition_id="serving.warm", status="timeout" if index < 3 else "completed",
+                    valid=index >= 3, elapsed_ms=2000, first_output_ms=10))
 
+    journal.write_text(journal_lines.header())
     append(0, 4096)
     async with browser(tmp_path) as client:
         detail = (await client.get('/api/runs/cli')).json()
@@ -220,6 +221,37 @@ async def test_cli_journal_event_cursor_sends_only_new_rows_and_resets(tmp_path,
         assert latest["seq"] == reset["seq"] and latest["live_requests"] == reset["records"]
 
 
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("replacement", [journal_lines.line("header", schema_version="7"), journal_lines.record(9)],
+                         ids=["older_header", "missing_header"])
+async def test_replacing_a_journal_with_an_unusable_one_clears_live_requests(tmp_path, monkeypatch, replacement):
+    monkeypatch.setattr("giraffe.web._EVENT_WAIT_SECONDS", 0)
+    directory = tmp_path / "cli"
+    write_metadata(directory, {"id": "cli", "state": "running", "heartbeat_at": _now(),
+        "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config()})
+    journal = directory / "evidence.jsonl"
+    journal.write_text(journal_lines.header() + journal_lines.record(0) + journal_lines.record(1))
+    async with browser(tmp_path) as client:
+        async def poll(after):
+            return (await client.get(f"/api/runs/cli/events?after={after}")).json()
+
+        detail = (await client.get("/api/runs/cli")).json()
+        assert len(detail["live_requests"]) == 2
+        assert (await poll(detail["seq"]))["idle"]
+        other = directory / "other.jsonl"
+        other.write_text(replacement)
+        other.replace(journal)
+        # Two clients hold the earlier cursor; the second polls after the rejection is cached.
+        for _ in range(2):
+            events = await poll(detail["seq"])
+            assert events["reset"] and not events["idle"]
+            assert events["records"] == [] and events["seq"] > detail["seq"]
+        settled = await poll(events["seq"])
+        assert settled["idle"] and not settled["reset"] and settled["seq"] == events["seq"]
+        fresh = (await client.get("/api/runs/cli")).json()
+        assert fresh["live_requests"] == [] and fresh["seq"] == events["seq"]
+
+
 @pytest.mark.parametrize("state", ["queued", "running", "stopping"])
 @pytest.mark.parametrize("journal_state", ["missing", "unreadable", "symlink"])
 async def test_external_run_without_readable_journal_waits_and_returns_idle(
@@ -232,20 +264,20 @@ async def test_external_run_without_readable_journal_waits_and_returns_idle(
     write_metadata(directory, {"id": "cli", "state": state, "heartbeat_at": _now(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config(), "seq": 17})
     journal = directory / "evidence.jsonl"
+    # Not recoverable yet, but the live view would follow it (with a new cursor) if it could read it.
+    unfinished = journal_lines.header().removesuffix("\n")
     if journal_state == "unreadable":
-        journal.write_text("\n")
-        from giraffe import web
-        original_open = web.open_run_file  # the one opener of run-folder files
+        journal.write_text(unfinished)
+        from giraffe import live_journal
 
-        def open_path(path, *args, **kwargs):
-            if Path(path) == journal:
-                raise PermissionError("journal unavailable")
-            return original_open(path, *args, **kwargs)
+        def open_path(path):
+            assert Path(path) == journal
+            raise PermissionError("journal unavailable")
 
-        monkeypatch.setattr(web, "open_run_file", open_path)
+        monkeypatch.setattr(live_journal, "open_journal", open_path)
     elif journal_state == "symlink":
         source = tmp_path / "other.jsonl"
-        source.write_text("\n")
+        source.write_text(unfinished)
         journal.symlink_to(source)
     async with browser(tmp_path) as client:
         begin = time.monotonic()
@@ -306,11 +338,10 @@ async def test_cli_journal_late_timeout_counts_once_after_eviction(tmp_path):
     journal = directory / "evidence.jsonl"
 
     def line(slot):
-        return json.dumps({"type": "record", "request_slot": slot, "budget_request_slot": slot, "record": {
-            "id": f"request-{slot}", "target": "local", "scenario": "warm",
-            "status": "timeout" if slot == 0 else "completed", "valid": slot != 0}}) + "\n"
+        return journal_lines.record(slot, id=f"request-{slot}", target="local",
+            status="timeout" if slot == 0 else "completed", valid=slot != 0)
 
-    journal.write_text(''.join(line(slot) for slot in range(1, 4098)) + line(0))
+    journal.write_text(journal_lines.header() + ''.join(line(slot) for slot in range(1, 4098)) + line(0))
     expected = {"evicted": 2, "through_slot": 1, "statuses": {"completed": 1, "timeout": 1}}
     async with browser(tmp_path) as client:
         for _ in range(2):

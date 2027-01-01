@@ -18,6 +18,7 @@ from giraffe.run_wire import api_report, public_request_record
 from giraffe.runner import run_suite
 from giraffe.storage import write_metadata
 from tests.fake_endpoint import FakeEndpoint, _Scenario
+from tests.journal_lines import header
 from tests.test_ux_results import run_render_checks
 from tests.test_web import browser
 from tests.test_workloads import config
@@ -145,15 +146,22 @@ async def test_journal_projects_only_qualified_measurements(tmp_path):
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
     })
     with (directory / "evidence.jsonl").open("w") as journal:
-        for index, sent in enumerate((True, False, True)):
+        journal.write(header())
+        for index, sent in enumerate((True, False, True, True, True)):
             row = REQUEST | {"id": str(index), "service_timing": PAIR | {"private": "hidden"}}
             if index == 2:
+                row["sent"] = False
+            elif index == 3:
+                row["scenario"] = states.SETUP_PROBE_READINESS
+            elif index == 4:
                 row.pop("scenario")
             journal.write(json.dumps({"type": "record", "budget_request_slot": index, "request_slot": index,
                                       "sent": sent, "record": row}) + "\n")
     async with browser(tmp_path) as client:
         response = await client.get("/api/runs/cli")
-    assert [row.get("service_timing") for row in response.json()["live_requests"]] == [PAIR, None, None]
+    assert [(row["id"], row.get("service_timing")) for row in response.json()["live_requests"]] == [
+        ("0", PAIR), ("1", None), ("2", PAIR), ("3", None)]
+    assert "hidden" not in response.text
 
 
 @pytest.mark.realtime(reason="renders the live and saved request dialogs in Node")

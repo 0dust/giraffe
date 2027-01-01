@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from . import states
 from . import models
+from .journal import header_usable
 from .run_files import NonRegularFileError, is_link, open_regular, replace_run_file
 from .stop_cause import cause_of, finished_fields
 
@@ -305,10 +306,8 @@ def journal_intact(directory: Path | str) -> bool:
     failure-summary wording and recovery eligibility use it. Cleanup protection does
     not: it keeps any unreleased ``evidence.jsonl`` bytes until ``set_kept(False)``.
     It accepts exactly what ``evidence.recover_evidence`` can rebuild: the first
-    complete line is a header of the current report schema
-    (``evidence.journal_header_usable``), decoded the same way. Bounded: at most
-    ``MAX_JOURNAL_PROBE_BYTES`` of the line is held; a longer one is judged by its
-    header prefix (the one approximation). A missing, symlinked, non-regular, empty,
+    complete line is a header of the current report schema (``journal.header_usable``,
+    which holds a bounded part of the line). A missing, symlinked, non-regular, empty,
     truncated or older-schema journal is not intact. Readability is checked by opening the
     file on every call, never answered from the cache: one that cannot be read now
     raises ``JournalUnreadableError`` whether or not its probe is cached.
@@ -407,26 +406,14 @@ _journal_probes = _RevisionCache()
 
 def _probe_journal(path: Path) -> bool:
     """Whether the journal's first line is a usable header; OSError (transient) propagates."""
-    from .evidence import CURRENT_HEADER_PREFIXES, journal_header_usable, open_journal
+    from .evidence import open_journal
 
     try:
         stream = open_journal(path)
     except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return False
     with stream:
-        # Decoded exactly as recover_evidence reads it.
-        line = stream.readline(MAX_JOURNAL_PROBE_BYTES)
-        if not line.endswith("\n"):
-            if len(line) < MAX_JOURNAL_PROBE_BYTES:
-                return False  # empty, or an interrupted first append
-            # A line longer than the probe: EvidenceWriter writes "type" and the schema
-            # first, so judge it by its prefix and skip (in bounded chunks) to its newline.
-            if line.startswith(CURRENT_HEADER_PREFIXES):
-                while chunk := stream.read(_JOURNAL_SCAN_CHUNK):
-                    if "\n" in chunk:
-                        return True
-            return False
-        return journal_header_usable(line)
+        return header_usable(stream)
 
 
 def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,
@@ -1092,9 +1079,6 @@ MAX_METADATA_BYTES = 1024 * 1024
 # of 2048 conditions), so 1 MiB would make legitimate runs unreadable. 64 MiB is far
 # above any file the writers produce yet still bounds a runaway or hostile file.
 MAX_RUN_METADATA_BYTES = 64 * 1024 * 1024
-# Bound on the journal prefix journal_intact holds in memory.
-MAX_JOURNAL_PROBE_BYTES = 1024 * 1024
-_JOURNAL_SCAN_CHUNK = 64 * 1024
 
 
 def read_json_object(path: Path | str, limit: int | None = None) -> dict:
