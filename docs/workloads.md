@@ -1702,6 +1702,37 @@ The counts cover the whole server and may include other traffic. Selecting a
 different request group does not change them. An external transfer alone
 cannot distinguish RAM from disk. These observations do not affect verdicts.
 
+**Cached prompt tokens by source** shows which cache tier supplied the reused
+tokens. It needs vLLM 0.32 or later, which publishes
+`vllm:prompt_tokens_cached_by_source_total`:
+
+| Source | Meaning |
+| --- | --- |
+| `device` | Already in the server's own KV cache |
+| `host` | Restored from the RAM host pool. An earlier request may have brought the blocks into RAM from disk |
+| `disk` | Restored from the disk tier. The file read may come from the operating system's page cache, so this does not prove a physical disk read |
+| `p2p` | Transferred from another vLLM server |
+| `external_unspecified` | Reused from outside the device, but vLLM did not report the tier. Never counted as RAM or disk |
+
+These counts are also server-wide and follow the same interval rules. Giraffe
+does not assign a source to individual requests. vLLM counts these tokens when
+it admits a request and the prompt sources above when it returns the first
+output, so the two tables can differ while requests are in flight.
+
+Giraffe skips a cache-tier interval if a counter falls. It also checks
+`process_start_time_seconds` and `vllm:prompt_tokens_cached_by_source_created`
+when available. A changed start time can reveal a restart even after the new
+counters have overtaken the old ones. Missing markers on just one side,
+incomplete sets of creation times, and stale or duplicate markers exclude the
+interval. If both scrapes omit all start times, only falling counters can
+reveal a restart. The next pair of consistent scrapes can be used again.
+
+For example, two 1,003-token requests on vLLM-Metal can each restore 992
+tokens. To compare RAM and disk, capture a separate pair of scrapes around
+each request on an otherwise idle server. After restarting the server to
+clear the RAM pool, take a new baseline before the disk request. Look for the
+992-token increase in `host` or `disk`. A missing source is not a measured zero.
+
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens
 per draft, and token acceptance rate (accepted / proposed). The same evidence is
